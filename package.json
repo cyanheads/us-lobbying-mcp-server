@@ -94,8 +94,8 @@
     "access": "public"
   },
   "dependencies": {
-    "@cyanheads/mcp-ts-core": "^0.13.22",
-    "@duckdb/node-api": "^2.0.0-r.1",
+    "@cyanheads/mcp-ts-core": "^0.13.24",
+    "@duckdb/node-api": "^2.0.1-r.1",
     "fast-xml-parser": "^5.12.1",
     "fast-xml-validator": "^1.4.4",
     "fflate": "^0.8.3",
@@ -103,15 +103,15 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.7",
+    "@biomejs/biome": "2.6.9",
     "@socketsecurity/bun-security-scanner": "^1.1.3",
-    "@types/node": "26.6.6",
-    "@vitest/coverage-istanbul": "5.1.0",
+    "@types/node": "26.6.11",
+    "@vitest/coverage-istanbul": "^5.1.2",
     "depcheck": "^1.4.7",
-    "fast-check": "^4.10.2",
-    "ignore": "^7.0.14",
-    "tsc-alias": "^1.9.10",
+    "fast-check": "^4.11.0",
+    "ignore": "^7.0.17",
+    "tsc-alias": "^1.9.12",
     "typescript": "^7.0.2",
-    "vitest": "^5.1.0"
+    "vitest": "^5.1.2"
   }
 }

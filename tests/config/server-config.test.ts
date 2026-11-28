@@ -1,5 +1,24 @@
 /** @fileoverview Server configuration through the real environment loader. @module tests/config/server-config */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+
+/**
+ * `parseEnvConfig` loads `./.env` from the working directory once per process, and
+ * that file fills any variable the test leaves unset. An empty working directory
+ * keeps a developer's local `.env` out of these expectations on Node and Bun alike.
+ */
+const originalCwd = process.cwd();
+let emptyCwd: string;
+beforeAll(() => {
+  emptyCwd = mkdtempSync(join(tmpdir(), 'uslobbying-config-'));
+  process.chdir(emptyCwd);
+});
+afterAll(() => {
+  process.chdir(originalCwd);
+  rmSync(emptyCwd, { recursive: true, force: true });
+});
 
 beforeEach(() => {
   vi.resetModules();
