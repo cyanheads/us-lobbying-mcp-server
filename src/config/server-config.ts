@@ -32,3 +32,18 @@ export function getServerConfig(): ServerConfig {
   });
   return config;
 }
+
+const DropGateSchema = z.object({
+  dataframeDropEnabled: ServerConfigSchema.shape.dataframeDropEnabled.catch(false),
+});
+
+/**
+ * The drop gate alone, read while the tool list is built at import, before `createApp()`
+ * opens its startup error boundary. An invalid value reads as off; `getServerConfig()` in
+ * `setup()` then rejects it through the startup banner before any transport binds.
+ */
+export function dataframeDropEnabled(): boolean {
+  return parseEnvConfig(DropGateSchema, {
+    dataframeDropEnabled: 'USLOBBYING_DATAFRAME_DROP_ENABLED',
+  }).dataframeDropEnabled;
+}

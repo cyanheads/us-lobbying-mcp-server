@@ -327,6 +327,29 @@ describe('dataframe contracts', () => {
   });
 
   it.each([
+    { variable: 'USLOBBYING_CLAMP_LIMITS', invalid: 'sometimes', drop: 'true', disabled: false },
+    {
+      variable: 'USLOBBYING_DATAFRAME_DROP_ENABLED',
+      invalid: 'maybe',
+      drop: 'maybe',
+      disabled: true,
+    },
+  ] as const)(
+    'builds the drop gate at import when $variable is invalid and leaves the report to setup',
+    async ({ variable, invalid, drop, disabled }) => {
+      vi.stubEnv('USLOBBYING_DATAFRAME_DROP_ENABLED', drop);
+      vi.stubEnv(variable, invalid);
+      vi.resetModules();
+      const { createDataframeDropTool } = await import(
+        '../../src/mcp-server/tools/definitions/dataframe-drop.tool.js'
+      );
+      expect(Reflect.has(createDataframeDropTool(), '__mcpDisabled')).toBe(disabled);
+      const { getServerConfig } = await import('../../src/config/server-config.js');
+      expect(() => getServerConfig()).toThrow(variable);
+    },
+  );
+
+  it.each([
     'DROP TABLE anything',
     "ATTACH ':memory:' AS other",
     "COPY (SELECT 1) TO '/tmp/forbidden.csv'",

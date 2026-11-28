@@ -2,7 +2,7 @@
 import { disabledTool, tool, z } from '@cyanheads/mcp-ts-core';
 import { CanvasIdSchema } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { getServerConfig } from '@/config/server-config.js';
+import { dataframeDropEnabled } from '@/config/server-config.js';
 import { withToolDeadline } from '@/config/tool-deadline.js';
 import { CanvasPointersShape } from '@/domain/contracts.js';
 import { formatResult } from '@/domain/format.js';
@@ -51,7 +51,7 @@ const definition = tool('uslobbying_dataframe_drop', {
 
 /** Retain operator enable guidance in the manifest when deletion is disabled. */
 export function createDataframeDropTool() {
-  return getServerConfig().dataframeDropEnabled
+  return dataframeDropEnabled()
     ? definition
     : disabledTool(definition, {
         reason: 'Dataframe deletion is disabled.',
