@@ -329,7 +329,7 @@ describe('transport failures and shared budget', () => {
   it('does not fetch queued work whose absolute deadline expires before its paced start', async () => {
     const { service, calls } = source(() => Response.json(page()));
     const first = service.listClients({});
-    const queued = service.listRegistrants({}, { deadlineMs: Date.now() + 1000 });
+    const queued = service.listRegistrants({}, { deadlineAtMs: Date.now() + 1000 });
     const observed = queued.catch((error: unknown) => error);
     await settle(first);
     expect(await observed).toBeInstanceOf(Error);
@@ -340,7 +340,7 @@ describe('transport failures and shared budget', () => {
       () => new Response('rate limit', { status: 429, headers: { 'Retry-After': '999999' } }),
     );
     await expect(
-      settle(service.listClients({}, { deadlineMs: Date.now() + 44000 })),
+      settle(service.listClients({}, { deadlineAtMs: Date.now() + 44000 })),
     ).rejects.toMatchObject({ data: { status: 429, retryAfter: '999999' } });
     expect(calls).toHaveLength(1);
   });
@@ -359,7 +359,7 @@ describe('transport failures and shared budget', () => {
       () => new Response('rate limit', { status: 429, headers: { 'Retry-After': '10' } }),
     );
     await expect(
-      settle(service.listClients({}, { deadlineMs: Date.now() + 5000 })),
+      settle(service.listClients({}, { deadlineAtMs: Date.now() + 5000 })),
     ).rejects.toMatchObject({ data: { status: 429 } });
     expect(calls).toHaveLength(1);
   });
@@ -391,10 +391,19 @@ describe('transport failures and shared budget', () => {
   });
   it('does not start after an expired deadline or retry beyond the remaining budget', async () => {
     const { service, calls } = source(() => new Response('unavailable', { status: 503 }));
-    expect(() => service.listClients({}, { deadlineMs: Date.now() })).toThrow();
+    /**
+     * A bound that elapses between acquisition's stop check and this check is a missed page bound: it carries the
+     * reason acquire() pauses on, like an expiry inside the retry ladder, rather than failing the paused call.
+     */
+    expect(() => service.listClients({}, { deadlineAtMs: Date.now() })).toThrow(
+      expect.objectContaining({
+        code: JsonRpcErrorCode.Timeout,
+        data: expect.objectContaining({ reason: 'retry_deadline_exceeded', retryable: false }),
+      }),
+    );
     expect(calls).toEqual([]);
     await expect(
-      settle(service.listClients({}, { deadlineMs: Date.now() + 100 })),
+      settle(service.listClients({}, { deadlineAtMs: Date.now() + 100 })),
     ).rejects.toBeDefined();
     expect(calls).toHaveLength(1);
   });
@@ -425,6 +434,82 @@ describe('transport failures and shared budget', () => {
     queuedController.abort(reason);
     expect(await queued).toBe(reason);
     expect(next.calls).toHaveLength(1);
+  });
+});
+
+/** The shapes a request that runs out of its deadline takes; acquisition pauses on exactly these. */
+describe('deadline misses', () => {
+  /** A response that never arrives; the exchange rejects only when its own signal aborts. */
+  const held = (init: RequestInit | undefined) =>
+    new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+    });
+  it('ends an exchange still in flight at its deadline as retry_deadline_exceeded', async () => {
+    const { service, calls } = source((_url, init) => held(init));
+    const startedAt = Date.now();
+    const observed = service
+      .listFilings({ filing_year: 2024 }, { deadlineAtMs: startedAt + 5000 })
+      .catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(calls[0]?.init?.signal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls[0]?.init?.signal?.aborted).toBe(true);
+    expect(await observed).toMatchObject({
+      code: JsonRpcErrorCode.Timeout,
+      data: { reason: 'retry_deadline_exceeded' },
+    });
+    expect(calls).toHaveLength(1);
+  });
+  it('sheds, before dispatch, a request whose paced slot falls past its deadline', async () => {
+    const { service, calls } = source(() => Response.json(page()));
+    const first = service.listClients({});
+    const late = service
+      .listRegistrants({}, { deadlineAtMs: Date.now() + 4099 })
+      .catch((error: unknown) => error);
+    expect(await late).toMatchObject({
+      code: JsonRpcErrorCode.RateLimited,
+      data: { reason: 'pacer_shed', shedKind: 'wait_projected' },
+    });
+    await settle(first);
+    expect(calls).toHaveLength(1);
+  });
+  it('sheds a queued request when a 429 cooldown closes the gate past its deadline', async () => {
+    const { service, calls } = source(
+      (url) =>
+        new Promise<Response>((resolve) =>
+          setTimeout(
+            () =>
+              resolve(
+                url.pathname === '/api/v1/clients/'
+                  ? new Response('rate limit', { status: 429, headers: { 'Retry-After': '30' } })
+                  : Response.json(page()),
+              ),
+            2000,
+          ),
+        ),
+    );
+    const startedAt = Date.now();
+    const limited = service.listClients({}).catch((error: unknown) => error);
+    let shedAt: number | undefined;
+    // Its paced slot at 4.1 s fits the 10 s deadline, so it queues; the 429 at 2 s closes the gate until 32 s.
+    const queued = service
+      .listRegistrants({}, { deadlineAtMs: startedAt + 10_000 })
+      .catch((error: unknown) => {
+        shedAt = Date.now() - startedAt;
+        return error;
+      });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(await queued).toMatchObject({
+      code: JsonRpcErrorCode.RateLimited,
+      data: { reason: 'pacer_shed', shedKind: 'wait_projected' },
+    });
+    expect(shedAt).toBe(2000);
+    await vi.runAllTimersAsync();
+    expect(await limited).toMatchObject({ data: { status: 429 } });
+    expect(calls.map((call) => call.url.pathname)).toEqual([
+      '/api/v1/clients/',
+      '/api/v1/clients/',
+    ]);
   });
 });
 

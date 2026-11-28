@@ -130,8 +130,8 @@ export const getContributions = tool(NAME, {
       thrownBy: 'service',
     },
   ],
-  async handler(input, ctx) {
-    ctx = withToolDeadline(ctx);
+  async handler(input, requestCtx) {
+    const ctx = withToolDeadline(requestCtx);
     const resolved = await scope(input, ctx, NAME, CEILINGS.source);
     const f = resolved.filters;
     validateAmountRange(f);

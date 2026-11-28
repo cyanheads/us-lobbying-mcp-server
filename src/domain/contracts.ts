@@ -1,10 +1,15 @@
 /** @fileoverview Shared provenance, delivery windows, datasets and acquisition callbacks. @module domain/contracts */
-import { z } from '@cyanheads/mcp-ts-core';
+import { type Context, z } from '@cyanheads/mcp-ts-core';
 import { DeliveryLimitsSchema } from './delivery-limits.js';
 import { type JsonValue, JsonValueSchema } from './json.js';
 
 /** Maximum duration of one tool call, including queueing and retries. */
 export const TOOL_DEADLINE_MS = 45_000;
+/**
+ * A tool call's context carrying its one absolute deadline, the epoch-millisecond instant its signal aborts.
+ * `withToolDeadline` fixes it at handler entry; acquisition and source adapters read it and start no clock of their own.
+ */
+export type DeadlineContext<T extends Context = Context> = T & { readonly deadlineAtMs: number };
 /** Maximum single network exchange, bounded further by the remaining tool deadline. */
 export const EXCHANGE_DEADLINE_MS = 20_000;
 /** Common absolute lifetime of scans, their retained and final chunks, and replay state. */
@@ -121,12 +126,16 @@ export interface AcquisitionPage<T extends JsonValue> {
   records: T[];
   upstreamCount?: number;
 }
-/** Source callback runs inside the caller's remaining deadline and cancellation. */
+/**
+ * Source callback runs inside the caller's cancellation and `deadlineAtMs`, the absolute epoch-millisecond instant
+ * by which the page, its pacer wait and its retries end; a page that cannot fit fails with the framework's
+ * `retry_deadline_exceeded` or `pacer_shed` error and sends nothing it cannot finish.
+ */
 export interface AcquisitionSource<T extends JsonValue> {
   fetchPage(
     position: JsonValue | null,
     signal: AbortSignal,
-    deadlineMs: number,
+    deadlineAtMs: number,
   ): Promise<AcquisitionPage<T>>;
   identify(record: T): string;
 }

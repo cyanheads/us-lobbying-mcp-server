@@ -1,6 +1,8 @@
-/** @fileoverview LDA delivery plumbing: count clamping through scope(), upstream page size and envelopes. @module tests/tools/lda/shared */
+/** @fileoverview LDA delivery plumbing: count clamping through scope(), upstream page size, envelopes and the year ceiling. @module tests/tools/lda/shared */
+import { z } from '@cyanheads/mcp-ts-core';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { withToolDeadline } from '../../../src/config/tool-deadline.js';
 import type { JsonValue } from '../../../src/domain/json.js';
 import type { DeliveryWindow } from '../../../src/services/acquisition/types.js';
 
@@ -12,6 +14,7 @@ beforeEach(() => {
   vi.stubEnv('USLOBBYING_CLAMP_LIMITS', undefined);
 });
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
 });
@@ -28,7 +31,7 @@ async function stored(
   filters: Record<string, JsonValue>,
 ): Promise<string> {
   const { acquire } = await load();
-  const result = await acquire(ctx, {
+  const result = await acquire(withToolDeadline(ctx), {
     tool: TOOL,
     scanKind: 'search',
     filters,
@@ -295,5 +298,136 @@ describe('include projection', () => {
     expect(
       envelope(page, { include: ['activity_descriptions', 'activity_lobbyists'] }, 'none').notices,
     ).toEqual([live]);
+  });
+});
+
+/** Every way the LDA tools derive a field from `year`, rebuilt over `base`; `later_check` shows whether a check after the ceiling still runs. */
+function derivations(base: z.ZodNumber) {
+  return z.object({
+    filing_year: base.optional().describe('Reported year.'),
+    contribution_year: base.min(2008).optional().describe('Reporting year from 2008.'),
+    years: z.array(base).min(1).optional().describe('Analytical years.'),
+    output_years: z.array(base).describe('Explicit requested years.'),
+    evidence_year: base.describe('Parent report year.'),
+    later_check: base.refine(() => false, 'Later check.').optional(),
+  });
+}
+/** The JSON Schema the SDK emits for `schema` in `tools/list`. */
+function emit(schema: z.ZodType, io: 'input' | 'output') {
+  return JSON.stringify(schema['~standard'].jsonSchema[io]({ target: 'draft-2020-12' }));
+}
+/** Parse result bytes for `value`, without and with `reportInput`. */
+function outcomes(schema: z.ZodType, value: unknown) {
+  return [false, true].map((reportInput) => {
+    const result = schema.safeParse(value, { reportInput });
+    return JSON.stringify(result.success ? { data: result.data } : { issues: result.error.issues });
+  });
+}
+/** Edge values around `maximum`, each also inside an array, plus a mixed array. */
+function samples(maximum: number) {
+  const values = [maximum, maximum + 1, maximum + 1.5, 1998, 2007, 1e20, String(maximum + 1)];
+  return [...values, ...values.map((value) => [value]), [1998, maximum + 1]];
+}
+/** Every derivation of `year` emits and parses byte for byte as the same derivation of `.max(maximum)`. */
+function expectMatchesMax(year: z.ZodNumber, maximum: number) {
+  const shared = derivations(year);
+  const reference = derivations(z.number().int().min(1999).max(maximum));
+  for (const io of ['input', 'output'] as const) expect(emit(shared, io)).toBe(emit(reference, io));
+  for (const [key, field] of Object.entries(reference.shape))
+    for (const value of samples(maximum))
+      expect(
+        outcomes(shared.shape[key as keyof typeof shared.shape], value),
+        `${key} ${JSON.stringify(value)}`,
+      ).toEqual(outcomes(field, value));
+}
+const issues = (schema: z.ZodType, value: unknown) => schema.safeParse(value).error?.issues;
+const NEW_YEAR = '2027-01-01T00:00:00.000Z';
+
+describe('year ceiling', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+  });
+  it('emits and validates as a .max(<current UTC year>) schema, keeping today’s errors', async () => {
+    vi.setSystemTime(new Date('2026-06-15T12:00:00Z'));
+    const { year } = await load();
+    expectMatchesMax(year, 2026);
+    expect(emit(year, 'input')).toBe(
+      '{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"integer","minimum":1999,"maximum":2026}',
+    );
+    expect(issues(year, 2026.5)).toEqual([
+      {
+        expected: 'int',
+        format: 'safeint',
+        code: 'invalid_type',
+        path: [],
+        message: 'Invalid input: expected int, received number',
+      },
+    ]);
+    expect(issues(year, '2026')).toEqual([
+      {
+        expected: 'number',
+        code: 'invalid_type',
+        path: [],
+        message: 'Invalid input: expected number, received string',
+      },
+    ]);
+    expect(issues(year.min(2008), 1998)).toEqual([
+      {
+        origin: 'number',
+        code: 'too_small',
+        minimum: 1999,
+        inclusive: true,
+        path: [],
+        message: 'Too small: expected number to be >=1999',
+      },
+      {
+        origin: 'number',
+        code: 'too_small',
+        minimum: 2008,
+        inclusive: true,
+        path: [],
+        message: 'Too small: expected number to be >=2008',
+      },
+    ]);
+    expect(issues(year, 2027)).toEqual([
+      {
+        origin: 'number',
+        code: 'too_big',
+        maximum: 2026,
+        inclusive: true,
+        path: [],
+        message: 'Too big: expected number to be <=2026',
+      },
+    ]);
+  });
+  it('raises the ceiling at 2027-01-01T00:00:00Z in the process that loaded it, on every surface', async () => {
+    vi.setSystemTime(new Date('2026-12-31T23:59:59.999Z'));
+    const { year } = await load();
+    expect(year.safeParse(2027).success).toBe(false);
+    expectMatchesMax(year, 2026);
+    vi.setSystemTime(new Date(NEW_YEAR));
+    expect(year.safeParse(2027)).toMatchObject({ success: true, data: 2027 });
+    expect(emit(year, 'input')).toContain('"maximum":2027');
+    expect(issues(year, 2028)).toEqual([
+      {
+        origin: 'number',
+        code: 'too_big',
+        maximum: 2027,
+        inclusive: true,
+        path: [],
+        message: 'Too big: expected number to be <=2027',
+      },
+    ]);
+    expectMatchesMax(year, 2027);
+  });
+  it('follows the UTC year where the local year still differs', async () => {
+    vi.stubEnv('TZ', 'America/Los_Angeles');
+    vi.setSystemTime(new Date('2026-12-31T12:00:00Z'));
+    const { year } = await load();
+    vi.setSystemTime(new Date('2027-01-01T04:00:00Z'));
+    const now = new Date();
+    expect([now.getFullYear(), now.getHours(), now.getUTCFullYear()]).toEqual([2026, 20, 2027]);
+    expect(year.safeParse(2027)).toMatchObject({ success: true, data: 2027 });
+    expectMatchesMax(year, 2027);
   });
 });

@@ -2,6 +2,7 @@
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TOOL_DEADLINE_MS } from '../../src/domain/contracts.js';
 import {
   latin1,
   principal,
@@ -13,6 +14,9 @@ import {
 
 const NAME = 'uslobbying_search_foreign_agents';
 const CLAMP_LOG = 'Clamped a count control to its served ceiling.';
+const REGISTRANTS_ZIP = '/bulk/zip/FARA_All_Registrants.xml.zip';
+const ACTIVE = 'https://efile.fara.gov/api/v1/Registrants/html/Active';
+const TERMINATED = 'https://efile.fara.gov/api/v1/Registrants/html/Terminated';
 let fara: typeof import('../../src/services/fara/fara-service.js');
 let definition: typeof import('../../src/mcp-server/tools/definitions/search-foreign-agents.tool.js');
 /** Fresh module graph, so server config and module-owned snapshot caches start empty. */
@@ -31,6 +35,7 @@ afterEach(() => {
   fara.disposeFaraPacer();
   vi.useRealTimers();
   vi.unstubAllEnvs();
+  vi.restoreAllMocks();
 });
 function install(respond: (url: URL) => Response) {
   const calls: string[] = [];
@@ -356,6 +361,7 @@ describe('FARA short-form search', () => {
       expect(calls).toEqual([
         `/api/v1/${noun}/json/Active/7108`,
         `/api/v1/${noun}/json/Terminated/7108`,
+        REGISTRANTS_ZIP,
       ]);
     },
   );
@@ -399,7 +405,7 @@ describe('FARA tool invocation', () => {
     }
     expect(delivered.map((row) => row.raw)).toEqual(rows);
     expect(delivered.map((row) => row.document_url)).toEqual(rows.map((row) => row.URL));
-    expect(calls).toEqual(['/api/v1/RegDocs/json/5931', '/CallAPI/GetJSON']);
+    expect(calls).toEqual(['/api/v1/RegDocs/json/5931', '/CallAPI/GetJSON', REGISTRANTS_ZIP]);
   });
   it('renders unsupported redirect recovery and the nonretryable reason on both error surfaces', async () => {
     const calls = install(
@@ -438,7 +444,9 @@ describe('FARA tool invocation', () => {
           ).join(''),
       ),
     );
-    await settle(fara.getFaraService().search({}, new AbortController().signal));
+    await settle(
+      fara.getFaraService().search({}, new AbortController().signal, Date.now() + TOOL_DEADLINE_MS),
+    );
     vi.advanceTimersByTime(3_600_000);
     const ctx = context();
     const first = await invoke({ name_contains: 'Match', page_size: 2 }, ctx);
@@ -454,8 +462,13 @@ describe('FARA tool invocation', () => {
     // Refresh an older source snapshot while the later acquisition remains valid.
     vi.setSystemTime(Date.parse(first.output.snapshot_retrieved_at ?? '') + 86_400_000);
     expect(
-      (await settle(fara.getFaraService().search({}, new AbortController().signal))).records[1]
-        ?.name,
+      (
+        await settle(
+          fara
+            .getFaraService()
+            .search({}, new AbortController().signal, Date.now() + TOOL_DEADLINE_MS),
+        )
+      ).records[1]?.name,
     ).toBe('Changed Match 0');
     const ids = first.output.records.map((row) => row.registration_number);
     let cursor = first.output.next_cursor;
@@ -538,7 +551,7 @@ describe('FARA tool invocation', () => {
     const second = await invoke({ cursor: first.output.next_cursor }, ctx);
     expect(second.output.effective_filters.page_size).toBe(1);
     expect(second.output.records[0]?.name).toBe('Café \u0080 2');
-    expect(calls).toEqual(['/api/v1/RegDocs/json/0001']);
+    expect(calls).toEqual(['/api/v1/RegDocs/json/0001', REGISTRANTS_ZIP]);
   });
   it('reports empty detail and no-match snapshot honestly on both surfaces', async () => {
     install((url) =>
@@ -701,4 +714,179 @@ describe('FARA tool invocation', () => {
         .join('\n'),
     ).toMatch(/cancel/i);
   });
+});
+
+describe('FARA detail registrant status', () => {
+  /** Live 7766-style principal rows, with every snapshot request answered by `snapshot`. */
+  function principalDetail(snapshot: (init?: RequestInit) => Response | Promise<Response>) {
+    const calls: string[] = [];
+    fara.initFaraService(async (input, init) => {
+      const url = new URL(String(input));
+      calls.push(url.pathname);
+      return url.pathname.endsWith('.zip')
+        ? snapshot(init)
+        : Response.json({ ROWSET: { ROW: { REG_NUMBER: 7766, FP_NAME: 'Synthetic principal' } } });
+    });
+    return calls;
+  }
+  it('carries the joined registrant status and its listing into detail records on both surfaces', async () => {
+    const calls = install((url) =>
+      url.pathname.endsWith('.zip')
+        ? snapshotResponse('registrants', registrant('7108', 'Firm A', '05/11/2022'))
+        : Response.json({
+            ROWSET: {
+              ROW: {
+                REG_NUMBER: 7108,
+                SF_FIRST_NAME: 'Anthony T',
+                SF_LAST_NAME: 'Podesta',
+                SF_TERM_DATE: '2022-05-11T00:00:00',
+              },
+            },
+          }),
+    );
+    const result = await invoke({
+      mode: 'detail',
+      detail: 'short_forms',
+      registration_number: '7108',
+      status: 'terminated',
+    });
+    expect(result.output.records[0]).toMatchObject({
+      status: 'terminated',
+      registrant_status: 'terminated',
+      listing_url: TERMINATED,
+    });
+    expect(result.output.snapshot_source_urls).toEqual([
+      `https://efile.fara.gov${REGISTRANTS_ZIP}`,
+    ]);
+    expect(result.text).toContain('"registrant_status":"terminated"');
+    expect(result.text).toContain(`"listing_url":"${TERMINATED}"`);
+    expect(calls).toEqual(['/api/v1/ShortFormRegistrants/json/Terminated/7108', REGISTRANTS_ZIP]);
+  });
+  it('discloses an unknown registrant status on both surfaces when the status read fails', async () => {
+    const calls = principalDetail(() => new Response('missing', { status: 404 }));
+    const result = await invoke({ mode: 'detail', registration_number: '7766' });
+    const notice =
+      "Registrant status is unknown for 1 of 1 records: the daily registrant snapshot could not be read. Those records omit registrant_status and carry the default Active registrant listing_url, which does not state their registrant's status.";
+    expect(result.output.records[0]).not.toHaveProperty('registrant_status');
+    expect(result.output.records[0]?.listing_url).toBe(ACTIVE);
+    expect(result.output.notices).toContain(notice);
+    expect(result.text).toContain(notice);
+    expect(result.output).not.toHaveProperty('snapshot_source_urls');
+    expect(calls).toEqual(['/api/v1/ForeignPrincipals/json/Active/7766', REGISTRANTS_ZIP]);
+  });
+  it('points an empty active collection to status all beside the empty-result notices on both surfaces', async () => {
+    install((url) =>
+      url.pathname.endsWith('.zip')
+        ? snapshotResponse('registrants', registrant('5926', 'Firm C', '12/31/2017'))
+        : Response.json({ ROWSET: '' }),
+    );
+    const result = await invoke({ mode: 'detail', registration_number: '5926' });
+    expect(result.output.total_matches).toBe(0);
+    expect(result.output.notices).toEqual([
+      'An empty FARA detail collection does not establish that the registration never existed.',
+      'Registration 5926 has no active foreign-principal records; status all also returns terminated ones. The registration is terminated in the daily registrant snapshot.',
+      'No FARA records matched; use uslobbying_list_reference topic fara_rules or countries, then revise uslobbying_search_foreign_agents.',
+    ]);
+    for (const notice of result.output.notices) expect(result.text).toContain(notice);
+  });
+  it('renders cancellation during the status read as a failed call', async () => {
+    const controller = new AbortController();
+    principalDetail((init) => {
+      controller.abort(new DOMException('Synthetic cancelled', 'AbortError'));
+      const exchange = init?.signal;
+      return new Promise((_resolve, reject) =>
+        exchange?.addEventListener('abort', () => reject(exchange.reason), { once: true }),
+      );
+    });
+    const response = await settle(
+      runToolContract(
+        definition.searchForeignAgentsTool,
+        { mode: 'detail', registration_number: '7766' },
+        { context: { signal: controller.signal } },
+      ),
+    );
+    expect(response.isError).toBe(true);
+    expect(response.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.RequestCancelled },
+    });
+    expect(response.structuredContent).not.toHaveProperty('records');
+  });
+  it('fails the call with Timeout, never a degraded success, when the tool deadline fires during the status read', async () => {
+    // Fake-clock stand-ins for the 45-second call deadline signals; the mock request signal stays live.
+    const deadlines: AbortController[] = [];
+    vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+      const controller = new AbortController();
+      if (ms === 45_000) deadlines.push(controller);
+      return controller.signal;
+    });
+    principalDetail((init) => {
+      for (const deadline of deadlines)
+        deadline.abort(new DOMException('Synthetic call deadline', 'TimeoutError'));
+      const exchange = init?.signal;
+      return new Promise((_resolve, reject) =>
+        exchange?.addEventListener('abort', () => reject(exchange.reason), { once: true }),
+      );
+    });
+    const response = await settle(
+      runToolContract(definition.searchForeignAgentsTool, {
+        mode: 'detail',
+        registration_number: '7766',
+      }),
+    );
+    expect(deadlines.length).toBeGreaterThan(0);
+    expect(response.isError).toBe(true);
+    expect(response.structuredContent).toMatchObject({ error: { code: JsonRpcErrorCode.Timeout } });
+    expect(response.structuredContent).not.toHaveProperty('records');
+  });
+  it('finds a principal by its Windows-1252 curly apostrophe on both surfaces', async () => {
+    install((url) =>
+      url.pathname.includes('ForeignPrincipals')
+        ? snapshotResponse(
+            'foreign_principals',
+            principal('7791', 'Prosecutor General’s Office of the Republic of Kazakhstan') +
+              principal('7792', 'Prosecutor General Office'),
+          )
+        : snapshotResponse('registrants', registrant('7791', 'Firm') + registrant('7792', 'Firm')),
+    );
+    const result = await invoke({
+      entity: 'foreign_principals',
+      name_contains: 'Prosecutor General’s',
+      status: 'all',
+    });
+    expect(result.output.total_matches).toBe(1);
+    expect(result.output.records[0]?.name).toBe(
+      'Prosecutor General’s Office of the Republic of Kazakhstan',
+    );
+    expect(result.text).toContain(
+      '"name":"Prosecutor General’s Office of the Republic of Kazakhstan"',
+    );
+  });
+});
+
+describe('FARA call deadline', () => {
+  it.each([
+    ['search', { name_contains: 'Firm' }],
+    ['detail', { mode: 'detail', registration_number: '7108' }],
+  ] as const)(
+    'bounds FARA %s by the deadline fixed at handler entry, not a clock of its own',
+    async (method, input) => {
+      install((url) =>
+        url.pathname.endsWith('.zip')
+          ? snapshotResponse('registrants', registrant('7108', 'Firm A'))
+          : Response.json({ ROWSET: { ROW: { REG_NUMBER: 7108, FP_NAME: 'Principal' } } }),
+      );
+      const service = vi.spyOn(fara.FaraService.prototype, method);
+      const tool = definition.searchForeignAgentsTool;
+      const enteredAt = Date.now();
+      const output = tool.output.parse(
+        await settle(Promise.resolve(tool.handler(tool.input.parse(input), context()))),
+      );
+      expect(output.total_matches).toBe(1);
+      expect(service).toHaveBeenCalledOnce();
+      expect(service.mock.calls[0]?.slice(1)).toEqual([
+        expect.any(AbortSignal),
+        enteredAt + TOOL_DEADLINE_MS,
+      ]);
+    },
+  );
 });

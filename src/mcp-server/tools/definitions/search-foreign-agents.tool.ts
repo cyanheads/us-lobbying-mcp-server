@@ -152,8 +152,8 @@ export const searchForeignAgentsTool = tool(NAME, {
         'Wait for retryAfter when present, then retry uslobbying_search_foreign_agents with the same filters and cursor.',
     },
   ],
-  async handler(input, ctx) {
-    ctx = withToolDeadline(ctx);
+  async handler(input, requestCtx) {
+    const ctx = withToolDeadline(requestCtx);
     const { delivery_limits } = deliveryDisclosure(input, CEILINGS.fara);
     input = normalizeDelivery(input, CEILINGS.fara);
     const supplied = scopeSchema.parse(
@@ -213,6 +213,7 @@ export const searchForeignAgentsTool = tool(NAME, {
               ...(scope.name_contains && { name_contains: scope.name_contains }),
             },
             ctx.signal,
+            ctx.deadlineAtMs,
           )
         : await getFaraService().detail(
             {
@@ -221,6 +222,7 @@ export const searchForeignAgentsTool = tool(NAME, {
               status,
             },
             ctx.signal,
+            ctx.deadlineAtMs,
           );
     const { records: _records, ...sourceMetadata } = source ?? { records: [] };
     const provenance = source

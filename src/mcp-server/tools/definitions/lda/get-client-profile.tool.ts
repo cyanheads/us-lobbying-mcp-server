@@ -140,8 +140,8 @@ export const getClientProfile = tool(NAME, {
       thrownBy: 'service',
     },
   ],
-  async handler(input, ctx) {
-    ctx = withToolDeadline(ctx);
+  async handler(input, requestCtx) {
+    const ctx = withToolDeadline(requestCtx);
     const resolved = await scope(input, ctx, NAME, (filters) =>
       filters.mode === 'profile' ? CEILINGS.analytical : CEILINGS.identities,
     );

@@ -180,47 +180,22 @@ export async function selectPeriodFilings(
   }
   return { selected, selections };
 }
-/** Local predicates run on the selected version, never on superseded originals. */
+/** Local filing predicates: analytics apply them after version selection, search to each version on its own. */
 export interface FilingPredicates {
-  expenses_max?: string;
-  expenses_min?: string;
-  income_max?: string;
-  income_min?: string;
   issue_code?: string;
-  specific_issues?: string;
 }
 /** Literal, case-insensitive text matching without regex interpretation. */
 export function includesLiteral(value: string | null | undefined, query: string): boolean {
   return value?.toLowerCase().includes(query.toLowerCase()) === true;
 }
-/** Whether one complete selected filing satisfies every local predicate. */
+/** Whether one complete filing satisfies every local predicate. */
 export function matchesFiling(filing: Filing, predicates: FilingPredicates): boolean {
-  const activities = filing.lobbying_activities ?? [];
-  if (
-    predicates.issue_code &&
-    !activities.some((activity) => activity.general_issue_code === predicates.issue_code)
-  )
-    return false;
-  const specificIssues = predicates.specific_issues;
-  if (
-    specificIssues &&
-    !activities.some((activity) => includesLiteral(activity.description, specificIssues))
-  )
-    return false;
-  for (const field of ['income', 'expenses'] as const) {
-    const minimum = predicates[`${field}_min`];
-    const maximum = predicates[`${field}_max`];
-    if (minimum === undefined && maximum === undefined) continue;
-    const amount = filing[field];
-    if (amount == null) return false;
-    const cents = moneyToCents(amount);
-    if (
-      (minimum !== undefined && cents < moneyToCents(minimum)) ||
-      (maximum !== undefined && cents > moneyToCents(maximum))
+  return (
+    !predicates.issue_code ||
+    (filing.lobbying_activities ?? []).some(
+      (activity) => activity.general_issue_code === predicates.issue_code,
     )
-      return false;
-  }
-  return true;
+  );
 }
 /** Known sums are absent when no source amount is known; income and expenses never combine. */
 export interface AnnualLedger {

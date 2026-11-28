@@ -19,7 +19,34 @@ import { moneyToCents } from '@/services/lobbying/analysis.js';
 
 /** Every upstream LDA request asks for LDA's maximum page; `page_size` inputs set the delivery count only. */
 export const LDA_PAGE_SIZE = 25;
-export const year = z.number().int().min(1999).max(new Date().getUTCFullYear());
+const currentUtcYear = () => new Date().getUTCFullYear();
+/**
+ * Report year, 1999 through the current UTC year. `.max()` would fix the ceiling when the module loads, so a
+ * process running past January 1 would keep rejecting the new year. The check reads the year on every parse
+ * and raises the issue `.max()` would (`continue` lets later checks run, as `.max()` does), and the `maximum`
+ * getter is read on every JSON Schema conversion, so `tools/list` advertises what a fresh process would.
+ */
+export const year = z
+  .number()
+  .int()
+  .min(1999)
+  .check((ctx) => {
+    const maximum = currentUtcYear();
+    if (ctx.value > maximum)
+      ctx.issues.push({
+        origin: 'number',
+        code: 'too_big',
+        maximum,
+        input: ctx.value,
+        inclusive: true,
+        continue: true,
+      });
+  })
+  .meta({
+    get maximum() {
+      return currentUtcYear();
+    },
+  });
 /** Trim optional text before validating its concrete grammar; blank form fields are omitted. */
 export function optionalFilter<T extends z.ZodType>(schema: T) {
   return z.preprocess(
@@ -324,12 +351,12 @@ export function source(noun: LdaNoun, partitions: Record<string, string | number
       const data = RowIdentitySchema.parse(row);
       return data.filing_uuid ?? data.id ?? invalid('Source record has no identity.');
     },
-    async fetchPage(position: JsonValue | null, signal: AbortSignal, deadlineMs: number) {
+    async fetchPage(position: JsonValue | null, signal: AbortSignal, deadlineAtMs: number) {
       const cursor = position === null ? { partition: 0, page: 1 } : PositionSchema.parse(position);
       const partition = partitions[cursor.partition];
       if (!partition) invalid('No source partition was supplied.');
       const filters = { ...partition, page: cursor.page };
-      const options = { signal, deadlineMs };
+      const options = { signal, deadlineAtMs };
       const page =
         noun === 'filings'
           ? await service.listFilings(filters, options)

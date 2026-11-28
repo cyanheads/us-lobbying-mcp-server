@@ -126,8 +126,8 @@ export const getIssueSpending = tool(NAME, {
       thrownBy: 'service',
     },
   ],
-  async handler(input, ctx) {
-    ctx = withToolDeadline(ctx);
+  async handler(input, requestCtx) {
+    const ctx = withToolDeadline(requestCtx);
     const resolved = await scope(input, ctx, NAME, CEILINGS.analytical);
     const f = resolved.filters;
     const issueCode = typeof f.issue_code === 'string' ? f.issue_code : undefined;

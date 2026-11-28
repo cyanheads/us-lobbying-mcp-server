@@ -98,7 +98,9 @@ export const searchLobbyists = tool(NAME, {
     covered_positions_only: z
       .boolean()
       .optional()
-      .describe('Activity only: require this lobbyist’s nonblank covered-position disclosure.'),
+      .describe(
+        'Activity only: require this lobbyist’s nonblank covered-position disclosure, whatever its text. To find filings whose lobbyists disclosed a given office or committee, use lobbyist_covered_position on uslobbying_search_filings.',
+      ),
   }),
   output: outputObject(Output.options),
   errors: [
@@ -142,8 +144,8 @@ export const searchLobbyists = tool(NAME, {
       thrownBy: 'service',
     },
   ],
-  async handler(input, ctx) {
-    ctx = withToolDeadline(ctx);
+  async handler(input, requestCtx) {
+    const ctx = withToolDeadline(requestCtx);
     const resolved = await scope(input, ctx, NAME, (filters) =>
       filters.mode === 'activity' ? CEILINGS.evidence : CEILINGS.identities,
     );

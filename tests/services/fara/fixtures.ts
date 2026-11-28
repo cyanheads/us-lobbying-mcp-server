@@ -1,11 +1,23 @@
-/** @fileoverview Synthetic Latin-1 FARA transport fixtures, never live source data. @module tests/services/fara/fixtures */
+/** @fileoverview Synthetic FARA transport fixtures (Windows-1252 bulk XML, ISO-8859-1 live JSON), never live source data. @module tests/services/fara/fixtures */
 import { Buffer } from 'node:buffer';
 import { zipSync } from 'fflate';
 import { vi } from 'vitest';
 
-/** Encode actual ISO-8859-1 bytes, including the C1 range. */
+/** Encode actual ISO-8859-1 bytes, including the C1 range, as FARA's live JSON sends them. */
 export function latin1(text: string): Uint8Array {
   return new Uint8Array(Buffer.from(text, 'latin1'));
+}
+/** WHATWG windows-1252 code points of bytes 0x80–0x9F; every other byte is its Latin-1 code point. */
+export const WINDOWS_1252_HIGH = '€\u0081‚ƒ„…†‡ˆ‰Š‹Œ\u008dŽ\u008f\u0090‘’“”•–—˜™š›œ\u009džŸ';
+/** Encode the Windows-1252 bytes FARA's bulk XML writer emits; a character outside the code page is a fixture error. */
+export function windows1252(text: string): Uint8Array {
+  return Uint8Array.from(text, (char) => {
+    const high = WINDOWS_1252_HIGH.indexOf(char);
+    if (high >= 0) return 0x80 + high;
+    const code = char.codePointAt(0) ?? -1;
+    if (code >= 0 && (code < 0x80 || (code >= 0xa0 && code <= 0xff))) return code;
+    throw new Error(`No Windows-1252 byte for U+${code.toString(16)}`);
+  });
 }
 const ARCHIVES = {
   registrants: { noun: 'Registrants', root: 'REGISTRANTS' },
@@ -17,12 +29,12 @@ export function snapshotResponse(kind: keyof typeof ARCHIVES, rows: string): Res
   const { noun, root } = ARCHIVES[kind];
   return xmlResponse(noun, `<${root}>${rows}</${root}>`);
 }
-/** Build a tiny real ZIP with the required XML member and misleading CSV. */
-export function xmlResponse(noun: string, xml: string): Response {
+/** Build a tiny real ZIP with the required XML member, as Windows-1252 text or exact bytes, and a misleading CSV. */
+export function xmlResponse(noun: string, xml: string | Uint8Array): Response {
   return new Response(
     new Uint8Array(
       zipSync({
-        [`FARA_All_${noun}.xml`]: latin1(xml),
+        [`FARA_All_${noun}.xml`]: typeof xml === 'string' ? windows1252(xml) : xml,
         [`FARA_All_${noun}.csv`]: latin1('"unclosed,broken\r\n'),
       }),
     ),

@@ -1,10 +1,10 @@
 ---
 name: us-lobbying-guide
-description: Chain uslobbying_* tools through federal lobbying and foreign-agent research — a company's or firm's reported spending by year and issue across the 2008 switch to quarterly reports, who lobbied for a client and what they were paid, a lobbyist's LD-203 reports, FARA checks on a person, and SQL over staged filings. Use when a total must survive amendments, relationship IDs and overlapping issues, or a name match must not become an identity.
+description: Chain uslobbying_* tools through federal lobbying and foreign-agent research — a company's or firm's reported spending by year and issue across the 2008 switch to quarterly reports, who lobbied for a client and what they were paid, revolving-door and coalition-affiliate filings, a lobbyist's LD-203 reports, FARA checks on a person, and SQL over staged filings. Use when a total must survive amendments, relationship IDs and overlapping issues, or a name match must not become an identity.
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.0"
+  version: "1.1"
 ---
 
 ## Scope
@@ -49,7 +49,11 @@ Company name → `uslobbying_get_client_profile` resolve → choose `candidates[
 
 **A firm's book of business.** `uslobbying_get_issue_spending` with `registrant_id`, `years` and no `issue_code`: its ledgers cover every selected filing of that registrant, `clients` rows split them per client relationship, and `issue_codes` rows give the overlapping per-code view. That tool refuses a `client_id` with neither `issue_code` nor `registrant_id`; profile mode answers one relationship across all issues.
 
-**Bill numbers or topic text.** No analytical tool filters on specific-issues text. `uslobbying_search_filings` with `specific_issues` runs LDA's text search, every version included (Gate 1). It is not an exact bill-number match: `H.R. 1` also returns filings whose only bill is H.R. 1491, so add `activity_descriptions` to `include` and confirm the mention in each description before counting a filing. For amounts, run a scoped profile or registrant scan and match activity descriptions, inline with `include` naming `activity_descriptions` or in SQL on the `activities` table, then total the matching selected filings once each.
+**Bill numbers or topic text.** No analytical tool filters on specific-issues text. `uslobbying_search_filings` with `specific_issues` runs LDA's text search, every version included (Gate 1). Quote the bill number and `OR` its spellings: `"H.R. 1" OR "HR 1" OR "H.R.1"`. Bare words must all appear anywhere in one activity's text, so unquoted `H.R. 1` can match a different bill beside a standalone "1" (as in "$1,500,000"). Matching is per activity and the filing returns whole, so add `activity_descriptions` to `include` and confirm each hit in `activity_descriptions` before counting a filing. For amounts, run a scoped profile or registrant scan and match activity descriptions, inline with `include` naming `activity_descriptions` or in SQL on the `activities` table, then total the matching selected filings once each.
+
+**Revolving door: filings whose lobbyists disclosed a government position.** `uslobbying_search_filings` with `lobbyist_covered_position`, a `filing_year` and `filing_period`, and `include` naming `activity_lobbyists`. Find the matching `lobbyists[].covered_position`, then follow that lobbyist's `id` into `uslobbying_search_lobbyists` activity mode. Upstream counts are lobbyist rows, not filings. The text is as disclosed, not verified employment.
+
+**Coalition affiliate: filings listing an organization as an affiliate.** `uslobbying_search_filings` with `affiliated_organization_name`, a `filing_year` and `filing_period`. Matching is by word prefix, so confirm the name in each filing's `affiliated_organizations`. The client on these filings is the coalition and the amounts are never the affiliate's. `uslobbying_get_client_profile` resolve mode never surfaces these filings.
 
 **A lobbyist's LD-203 reports.** Take the `lobbyist_id` from `uslobbying_search_lobbyists` search mode, then call `uslobbying_get_contributions` with it and a `filing_year` from 2008 on.
 
@@ -60,7 +64,7 @@ Company name → `uslobbying_get_client_profile` resolve → choose `candidates[
 **Is a person a registered foreign agent, and for whom.** `uslobbying_search_foreign_agents` search with entity `short_forms`, the name in `name_contains`, and status `all`, since the default `active` hides terminated filings. Repeat with entity `registrants`, since a name can match there too.
 
 - Take each hit's `registration_number` to detail mode. `foreign_principals` (status `all`) lists the registration's principals and does not say which of them this individual worked for; `documents` rows name either the individual of a Short-Form (`short_form_name`) or the principal a document concerns (`foreign_principal_name`), each with its `document_url`; no row pairs an individual with a principal.
-- Search reads a daily snapshot and detail mode reads live. `snapshot_unavailable` is an outage, not zero matches.
+- Search reads a daily snapshot; detail mode reads live and joins `registrant_status` from the daily snapshot. In detail an unreadable snapshot leaves `registrant_status` unknown with a notice and never fails the call; an empty `active` collection points to `status: "all"`. `snapshot_unavailable` still fails search and is an outage, not zero matches.
 
 **SQL over staged filings.** When `canvas_available` is true, a completed profile or issue scan stages its tables and every final window carries the `canvas_id`. Call `uslobbying_dataframe_describe` with it for the table and column names before writing SQL, then `uslobbying_dataframe_query` with one read-only SELECT. Pass the same `canvas_id` on a later scan's first call to stage its tables beside the first; tables expire at the `expires_at` describe reports.
 

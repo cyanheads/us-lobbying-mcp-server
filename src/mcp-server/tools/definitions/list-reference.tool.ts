@@ -147,7 +147,7 @@ const authored: Partial<Record<Topic, Entries>> = {
       name: 'Covered government positions',
       source: 'methodology',
       description:
-        'Disclosed filing-scoped text is not verified present employment or an inferred date range.',
+        'Disclosed filing-scoped text is not verified present employment or an inferred date range. Search the text with uslobbying_search_filings lobbyist_covered_position; uslobbying_search_lobbyists covered_positions_only checks only that the requested lobbyist’s disclosure is nonblank.',
     },
     {
       value: 'acquisition',
@@ -170,7 +170,7 @@ const authored: Partial<Record<Topic, Entries>> = {
       name: 'Daily search snapshots',
       source: 'fara',
       description:
-        'Search uses complete daily registrant, foreign-principal and short-form snapshots, not live per-hit requests. The short-form snapshot downloads only for short-form searches; principal and short-form searches also load the registrant snapshot for registrant_status. Detail fetches only a chosen collection. Snapshot failure is not an empty result.',
+        'Search uses complete daily registrant, foreign-principal and short-form snapshots, not live per-hit requests. The short-form snapshot downloads only for short-form searches; principal and short-form searches also load the registrant snapshot for registrant_status. Detail fetches only the chosen live collection, then joins registrant_status from the cached registrant snapshot. When that snapshot lacks a registration or lists it with conflicting statuses, or a detail call cannot read it, registrant_status is unknown: records omit it, listing_url is the default Active listing, and a notice says so. Search snapshot failure is not an empty result.',
     },
     {
       value: 'interpretation',
@@ -181,8 +181,11 @@ const authored: Partial<Record<Topic, Entries>> = {
     },
   ],
 };
-/** One topic's complete vocabulary, built as a new array: the service's cached entries are shared. */
-async function vocabulary(topic: Topic, signal: AbortSignal) {
+/**
+ * One topic's complete vocabulary, built as a new array: the service's cached entries are shared. The FARA country
+ * snapshot ends by `deadlineAtMs`, the call deadline; the shared LDA constants flight keeps its own budget.
+ */
+async function vocabulary(topic: Topic, signal: AbortSignal, deadlineAtMs: number) {
   const explanations = authored[topic];
   if (explanations)
     return {
@@ -198,7 +201,7 @@ async function vocabulary(topic: Topic, signal: AbortSignal) {
   }));
   if (topic !== 'countries')
     return { entries, retrieved_at: lda.retrieved_at, source_urls: [...LDA_SOURCE_URLS] };
-  const fara = await getFaraService().countries(signal);
+  const fara = await getFaraService().countries(signal, deadlineAtMs);
   entries.push(
     ...fara.countries.map((country) => ({
       value: country,
@@ -279,9 +282,18 @@ export const listReference = tool(NAME, {
         'Retry uslobbying_list_reference with topic countries when the FARA snapshot is available; a known registration_number can still be inspected with uslobbying_search_foreign_agents mode detail.',
       thrownBy: 'service',
     },
+    {
+      reason: 'source_rate_limited',
+      code: JsonRpcErrorCode.RateLimited,
+      retryable: true,
+      thrownBy: 'service',
+      when: 'FARA returns HTTP 429 for the country snapshot after bounded retries.',
+      recovery:
+        'Wait for retryAfter when present, then retry uslobbying_list_reference with topic countries.',
+    },
   ],
-  async handler(input, ctx) {
-    ctx = withToolDeadline(ctx);
+  async handler(input, requestCtx) {
+    const ctx = withToolDeadline(requestCtx);
     const filter = optionalText(input.filter)?.toLowerCase().split(/\s+/).join(' ');
     const filters = { ...(input.topic && { topic: input.topic }), ...(filter && { filter }) };
     const checkpoint = input.cursor
@@ -313,7 +325,7 @@ export const listReference = tool(NAME, {
       return Output.parse(result.response);
     };
     if (checkpoint) return deliver();
-    const value = await vocabulary(topic, ctx.signal);
+    const value = await vocabulary(topic, ctx.signal, ctx.deadlineAtMs);
     const tokens = filter?.split(' ') ?? [];
     const entries = value.entries.filter((entry) =>
       tokens.every((token) =>

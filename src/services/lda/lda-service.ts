@@ -129,9 +129,14 @@ const RETRYABLE_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
 export type LdaFilters<N extends LdaNoun> = Partial<
   Record<(typeof allowed)[N][number], string | number | boolean>
 >;
-/** A deadline is an absolute epoch millisecond instant shared with acquisition. */
+/** One request's cancellation and deadline. */
 export interface LdaRequestOptions {
-  deadlineMs?: number;
+  /**
+   * Absolute epoch-millisecond instant the request's pacer wait, attempts and backoff all end by; acquisition
+   * passes its page bound. Without one, the request keeps its own 45 s budget: the shared constants flight serves
+   * several calls, each waiter bounded by its own signal.
+   */
+  deadlineAtMs?: number;
   signal?: AbortSignal;
 }
 /** Fetch-compatible seam for deterministic transport verification. */
@@ -257,12 +262,13 @@ export class LdaService {
     return Number(page);
   }
   private request<T>(url: URL, schema: z.ZodType<T>, options: LdaRequestOptions): Promise<T> {
-    const deadline = Math.min(
-      options.deadlineMs ?? Date.now() + TOOL_DEADLINE_MS,
-      Date.now() + TOOL_DEADLINE_MS,
-    );
+    const deadline = options.deadlineAtMs ?? Date.now() + TOOL_DEADLINE_MS;
+    // The retry ladder's expiry reason: a bound that elapses after acquisition's stop check is a missed page bound.
     if (deadline <= Date.now())
-      throw timeout('The LDA acquisition deadline has elapsed.', { retryable: false });
+      throw timeout('The LDA acquisition deadline has elapsed.', {
+        reason: 'retry_deadline_exceeded',
+        retryable: false,
+      });
     return withRetry(
       ({ signal, remainingMs }) =>
         this.pacer.run(

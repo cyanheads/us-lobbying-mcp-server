@@ -2,9 +2,9 @@
 import { z } from '@cyanheads/mcp-ts-core';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { SOURCE_CACHE_TTL_MS } from '../../src/domain/contracts.js';
+import { SOURCE_CACHE_TTL_MS, TOOL_DEADLINE_MS } from '../../src/domain/contracts.js';
 import { listReference } from '../../src/mcp-server/tools/definitions/list-reference.tool.js';
-import { initFaraService } from '../../src/services/fara/fara-service.js';
+import { FaraService, initFaraService } from '../../src/services/fara/fara-service.js';
 import { getLdaService, initLdaService } from '../../src/services/lda/lda-service.js';
 import { principal, settle, snapshotResponse } from '../services/fara/fixtures.js';
 
@@ -289,6 +289,9 @@ describe('reference contracts', () => {
     const byValue = new Map(entriesOf(rules.data).map((entry) => [entry.value, entry.description]));
     expect(byValue.get('status')).toContain('short form');
     expect(byValue.get('snapshots')).toContain('short-form snapshots');
+    expect(byValue.get('snapshots')).toContain(
+      'Detail fetches only the chosen live collection, then joins registrant_status from the cached registrant snapshot',
+    );
     expect(byValue.get('interpretation')).toContain('no identity across registrations');
   });
   it('reports the shared constants fetch time as retrieved_at without refetching', async () => {
@@ -409,6 +412,26 @@ describe('reference contracts', () => {
     expect(output.text).toContain('source_schema_changed');
     expect(output.text).toContain('methodology');
   });
+  it('declares recovery for a rate-limited FARA country snapshot', async () => {
+    body = [{ value: 'CA', name: 'Canada' }];
+    const faraCalls: string[] = [];
+    initFaraService(async (input) => {
+      faraCalls.push(new URL(String(input)).pathname);
+      return new Response('slow down', { status: 429 });
+    });
+    const output = await invoke({ topic: 'countries' });
+    expect(output.result.isError).toBe(true);
+    expect(faraCalls).toHaveLength(2);
+    expect(output.data).toMatchObject({
+      error: {
+        data: {
+          reason: 'source_rate_limited',
+          recovery: { hint: expect.stringContaining('topic countries') },
+        },
+      },
+    });
+    expect(output.text).toContain('topic countries');
+  });
   it('combines separately attributed LDA codes and exact FARA source country labels', async () => {
     body = [{ value: 'CA', name: 'Canada' }];
     const faraCalls: string[] = [];
@@ -434,5 +457,41 @@ describe('reference contracts', () => {
     expect(output.data).toMatchObject({ total_entries: 3, matched_entries: 3 });
     expect(faraCalls).toHaveLength(1);
     expect(output.text).toContain('https://efile.fara.gov');
+  });
+  it('bounds the FARA country snapshot by the deadline fixed at handler entry, after the paced LDA read', async () => {
+    getLdaService().dispose();
+    initLdaService({
+      fetch: () =>
+        new Promise((resolve) =>
+          setTimeout(() => resolve(Response.json([{ value: 'CA', name: 'Canada' }])), 3000),
+        ),
+    });
+    initFaraService(async () =>
+      snapshotResponse('foreign_principals', principal('001', 'Synthetic', 'Canada')),
+    );
+    const original = FaraService.prototype.countries;
+    let calledAt: number | undefined;
+    const countries = vi.spyOn(FaraService.prototype, 'countries').mockImplementation(function (
+      this: FaraService,
+      ...args: Parameters<typeof original>
+    ) {
+      calledAt = Date.now();
+      return original.apply(this, args);
+    });
+    try {
+      const enteredAt = Date.now();
+      const pending = listReference.handler(listReference.input.parse({ topic: 'countries' }), {
+        ...createMockContext({ errors: listReference.errors }),
+        state,
+      });
+      await vi.runAllTimersAsync();
+      expect((await pending).entries).toHaveLength(2);
+      expect(calledAt).toBe(enteredAt + 3000);
+      expect(countries.mock.calls).toEqual([
+        [expect.any(AbortSignal), enteredAt + TOOL_DEADLINE_MS],
+      ]);
+    } finally {
+      countries.mockRestore();
+    }
   });
 });

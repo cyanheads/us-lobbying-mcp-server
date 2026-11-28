@@ -1,12 +1,12 @@
 /** @fileoverview Revisioned scans, immutable source chunks and count-bounded whole-record delivery. @module services/acquisition/acquisition-service */
 import { createHash, randomUUID } from 'node:crypto';
 import { type Context, z } from '@cyanheads/mcp-ts-core';
-import { serviceUnavailable, validationError } from '@cyanheads/mcp-ts-core/errors';
+import { McpError, serviceUnavailable, validationError } from '@cyanheads/mcp-ts-core/errors';
 import {
   ACQUISITION_TTL_MS,
   type AcquisitionCheckpoint,
   type AcquisitionSource,
-  TOOL_DEADLINE_MS,
+  type DeadlineContext,
 } from '@/domain/contracts.js';
 import { type JsonValue, JsonValueSchema } from '@/domain/json.js';
 import { exclusive, invalidCursor, readJson, removeJson, writeJson } from './storage.js';
@@ -14,6 +14,27 @@ import { type Manifest, ManifestSchema, type ResponseBuilder } from './types.js'
 
 /** Rows per stored retained or final chunk; delivery windows read across chunk boundaries. */
 const CHUNK_ROWS = 125;
+/**
+ * The end of the call kept free of page fetches: index and chunk writes, a completing scan's finalize, the window
+ * and its publication run in it, before the call deadline aborts.
+ */
+const STOP_RESERVE_MS = 1000;
+/**
+ * A page that ran out of the fetch budget it was given: the framework retry's deadline passed, or the pacer could
+ * not seat it in time, at enqueue or once a 429 cooldown closed the gate past it while it waited. A transient
+ * upstream error whose next retry cannot fit before the bound counts too, since the retry reports it as its
+ * deadline passing. A full queue, an upstream error that ends its retries, an upstream Retry-After longer than the
+ * budget and cancellation are not.
+ */
+function missedBound(error: unknown): boolean {
+  if (!(error instanceof McpError)) return false;
+  const reason = error.data?.reason;
+  const shedKind = error.data?.shedKind;
+  return (
+    reason === 'retry_deadline_exceeded' ||
+    (reason === 'pacer_shed' && (shedKind === 'wait_projected' || shedKind === 'wait_elapsed'))
+  );
+}
 const pageSizeSchema = z.number().int().min(1);
 const maxPagesSchema = z.number().int().min(1).max(5);
 const rowsSchema = z.array(JsonValueSchema);
@@ -223,11 +244,17 @@ async function finalWindow(
 /**
  * Top up pending matches to `pageSize` within `maxPages` and the call deadline, or drain a retained
  * tail, then deliver one count-bounded window. Progress publishes only after every write succeeds.
+ * Every page must finish `STOP_RESERVE_MS` before `ctx.deadlineAtMs`. A page that misses that bound pauses the
+ * call like the graceful stop, delivering what is pending with a cursor that refetches it, unless the call has
+ * nothing to commit or deliver; then, as on cancellation, the page's error propagates.
  */
-export async function acquire(ctx: Context, options: AcquireOptions): Promise<AcquisitionResult> {
+export async function acquire(
+  ctx: DeadlineContext,
+  options: AcquireOptions,
+): Promise<AcquisitionResult> {
   const maxPages = maxPagesSchema.parse(options.maxPages ?? 1);
   const pageSize = pageSizeSchema.parse(options.pageSize);
-  const deadline = Date.now() + TOOL_DEADLINE_MS;
+  const fetchBy = ctx.deadlineAtMs - STOP_RESERVE_MS;
   const manifest = options.cursor
     ? await load(ctx, options.cursor, options.tool, options.scanKind, options.filters)
     : initial(options);
@@ -266,10 +293,17 @@ export async function acquire(ctx: Context, options: AcquireOptions): Promise<Ac
       pageIndex++
     ) {
       ctx.signal.throwIfAborted();
-      if (Date.now() + 1000 >= deadline) break;
-      const page = pageSchema.parse(
-        await options.source.fetchPage(next.position, ctx.signal, deadline),
-      );
+      if (Date.now() >= fetchBy) break;
+      let raw: unknown;
+      try {
+        raw = await options.source.fetchPage(next.position, ctx.signal, fetchBy);
+      } catch (error) {
+        // Unpublished, the missed page stays the scan's position; the next call refetches it.
+        if (!ctx.signal.aborted && (pageIndex > 0 || next.pending.length > 0) && missedBound(error))
+          break;
+        throw error;
+      }
+      const page = pageSchema.parse(raw);
       const signature = stable(next.position);
       if (next.positions.includes(signature))
         throw serviceUnavailable('The source repeated a page position.', {

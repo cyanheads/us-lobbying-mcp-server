@@ -58,6 +58,24 @@ interface Snapshot {
 }
 const snapshots = new Map<SnapshotKind, Snapshot>();
 const flights = new SingleFlight<SnapshotKind, Snapshot>();
+/**
+ * The bulk XML is Windows-1252, its 0x80–0x9F bytes punctuation such as ’ – “ and letters such as š. WHATWG
+ * windows-1252 gives every byte one code point, the five bytes it leaves undefined their C1 code points.
+ */
+const bulkText = new TextDecoder('windows-1252');
+/**
+ * Longest wait for the registrant snapshot behind a detail collection. A cold read waits at most one 4.1 s
+ * pacer gap for its slot, then downloads and parses in 0.3–0.6 s (measured); 15 s also covers two FARA
+ * requests queued ahead of it.
+ */
+const STATUS_READ_MS = 15_000;
+/** The status read gives up this long before the call deadline, leaving time to return the collection. */
+const STATUS_READ_RESERVE_MS = 1_000;
+/** A registration's status in the registrant snapshot; rows that disagree make it conflicting. */
+type StatusIndex = Map<string, FaraRecord['status'] | 'conflicting'>;
+/** Why a record's registrant status is unknown: the snapshot was not read, lacks it, or contradicts itself. */
+const UNKNOWN_STATUS = ['unread', 'absent', 'conflicting'] as const;
+type UnknownStatus = (typeof UNKNOWN_STATUS)[number];
 
 function schemaFailure(cause?: unknown): McpError {
   return new McpError(
@@ -104,6 +122,68 @@ function dates(
 function listing(status: FaraStatus = 'active'): string {
   return `${ORIGIN}/api/v1/Registrants/html/${status === 'terminated' ? 'Terminated' : 'Active'}`;
 }
+function statusIndex(registrants: Snapshot): StatusIndex {
+  const index: StatusIndex = new Map();
+  for (const { registration_number: id, status } of registrants.records)
+    index.set(id, index.has(id) && index.get(id) !== status ? 'conflicting' : status);
+  return index;
+}
+/** A registration's registrant status, or why it is unknown; no index means the snapshot was not read. */
+function registrantStatusOf(
+  index: StatusIndex | undefined,
+  id: string,
+): NonNullable<FaraRecord['status']> | UnknownStatus {
+  return index ? (index.get(id) ?? 'absent') : 'unread';
+}
+/** Join registrant status onto entity records; an unknown status keeps the default listing and is disclosed. */
+function joinRegistrantStatus(
+  records: FaraRecord[],
+  index: StatusIndex | undefined,
+): { records: FaraRecord[]; notices: string[] } {
+  const unknown = new Map<UnknownStatus, number>();
+  const joined = records.map((record) => {
+    const status = registrantStatusOf(index, record.registration_number);
+    if (status === 'active' || status === 'terminated')
+      return { ...record, registrant_status: status, listing_url: listing(status) };
+    unknown.set(status, (unknown.get(status) ?? 0) + 1);
+    return record;
+  });
+  const because = {
+    unread: 'the daily registrant snapshot could not be read',
+    absent: 'their registration is absent from the daily registrant snapshot',
+    conflicting: "their registration's rows in the daily registrant snapshot disagree on status",
+  } satisfies Record<UnknownStatus, string>;
+  return {
+    records: joined,
+    notices: UNKNOWN_STATUS.flatMap((why) => {
+      const count = unknown.get(why);
+      return count
+        ? [
+            `Registrant status is unknown for ${count} of ${records.length} records: ${because[why]}. Those records omit registrant_status and carry the default Active registrant listing_url, which does not state their registrant's status.`,
+          ]
+        : [];
+    }),
+  };
+}
+/** An empty active principal or short-form collection points to status all and says what the snapshot knows. */
+function emptyActiveNote(
+  id: string,
+  detail: 'foreign_principals' | 'short_forms',
+  index: StatusIndex | undefined,
+): string {
+  const note = `Registration ${id} has no active ${detail === 'foreign_principals' ? 'foreign-principal' : 'short-form'} records; status all also returns terminated ones.`;
+  const status = registrantStatusOf(index, id);
+  const because = {
+    unread: 'the daily registrant snapshot could not be read',
+    absent: 'it is absent from the daily registrant snapshot',
+    conflicting: 'its rows in the daily registrant snapshot disagree on status',
+  } satisfies Record<UnknownStatus, string>;
+  return status === 'active'
+    ? note
+    : status === 'terminated'
+      ? `${note} The registration is terminated in the daily registrant snapshot.`
+      : `${note} Its registrant status is unknown: ${because[status]}.`;
+}
 function field(raw: XmlRow, key: string): string | undefined {
   const value = raw[key];
   if (value !== undefined && typeof value !== 'string') throw schemaFailure();
@@ -121,7 +201,10 @@ function person(first: string | null | undefined, last: string | null | undefine
     ...(last ? { last_name: last } : {}),
   };
 }
-/** Daily bulk archives: ZIP noun, XML root element, and each row's normalized record. */
+/**
+ * Daily bulk archives: ZIP noun, XML root element, and each row's normalized record. Principal and short-form
+ * records carry the default listing until search joins their registrant's status.
+ */
 const ARCHIVES: Record<
   SnapshotKind,
   { noun: string; root: string; record: (raw: XmlRow) => FaraRecord }
@@ -163,7 +246,7 @@ const ARCHIVES: Record<
         ...dates(field(raw, 'FP_registration_date'), termination),
         ...(registrantName !== undefined && { registrant_name: registrantName }),
         ...(country !== undefined && { country }),
-        listing_url: listing(status),
+        listing_url: listing(),
         raw,
       };
     },
@@ -182,15 +265,16 @@ const ARCHIVES: Record<
         status,
         ...dates(field(raw, 'Short_form_date'), termination),
         ...(registrantName !== undefined && { registrant_name: registrantName }),
-        listing_url: listing(status),
+        listing_url: listing(),
         raw,
       };
     },
   },
 };
+/** The caller's signal, also aborting at the call deadline `deadlineAtMs`; an expired deadline throws Timeout. */
 function callSignal(signal: AbortSignal, deadlineAtMs: number): AbortSignal {
   signal.throwIfAborted();
-  const remainingMs = Math.min(TOOL_DEADLINE_MS, deadlineAtMs - Date.now());
+  const remainingMs = deadlineAtMs - Date.now();
   if (remainingMs <= 0)
     throw new McpError(JsonRpcErrorCode.Timeout, 'FARA call deadline expired.', {
       retryable: false,
@@ -332,7 +416,7 @@ export class FaraService {
         }
         const member = members[`FARA_All_${noun}.xml`];
         if (!member) throw schemaFailure();
-        const text = Buffer.from(member).toString('latin1');
+        const text = bulkText.decode(member);
         if (/<!DOCTYPE|<!ENTITY|<__proto__(?:\s|>|\/)/i.test(text)) throw schemaFailure();
         let parsed: unknown;
         try {
@@ -381,10 +465,18 @@ export class FaraService {
     }
   }
 
+  /** The cached snapshot while it is fresh; reading it sends nothing. */
+  private cached(kind: SnapshotKind): Snapshot | undefined {
+    const cached = snapshots.get(kind);
+    return cached && Date.now() - Date.parse(cached.retrievedAt) < SOURCE_CACHE_TTL_MS
+      ? cached
+      : undefined;
+  }
+
   private async snapshot(kind: SnapshotKind, signal: AbortSignal): Promise<Snapshot> {
     signal.throwIfAborted();
-    const cached = snapshots.get(kind);
-    if (cached && Date.now() - Date.parse(cached.retrievedAt) < SOURCE_CACHE_TTL_MS) return cached;
+    const cached = this.cached(kind);
+    if (cached) return cached;
     return await flights.join(kind, signal, async (flightSignal) => {
       const loaded = await this.loadSnapshot(kind, flightSignal);
       snapshots.set(kind, loaded);
@@ -392,11 +484,41 @@ export class FaraService {
     });
   }
 
-  /** Filter the entire selected daily snapshot; results are ready to pin into a continuation. */
+  /**
+   * The registrant snapshot for a detail collection's status, or undefined when it cannot be read within its own
+   * bound, which ends before the call deadline. The end of the call itself (`scope`: caller cancellation or the
+   * call deadline) and programmer errors throw; leaving the shared load stops only this caller's wait.
+   */
+  private async registrantsWithin(
+    scope: AbortSignal,
+    deadlineAtMs: number,
+  ): Promise<Snapshot | undefined> {
+    scope.throwIfAborted();
+    const budgetMs = Math.min(STATUS_READ_MS, deadlineAtMs - STATUS_READ_RESERVE_MS - Date.now());
+    // With no time left the read sends nothing: a fresh cached snapshot still answers, a cold one stays unread.
+    if (budgetMs <= 0) return this.cached('registrants');
+    const bound = new AbortController();
+    // A timer, not AbortSignal.timeout(): the bound runs on the clock of the pacer gaps and retry backoffs it races.
+    const timer = setTimeout(() => bound.abort(), budgetMs);
+    try {
+      return await this.snapshot('registrants', AbortSignal.any([scope, bound.signal]));
+    } catch (cause) {
+      if (scope.aborted) throw scope.reason;
+      if (bound.signal.aborted || cause instanceof McpError) return undefined;
+      throw cause;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Filter the entire selected daily snapshot; results are ready to pin into a continuation. `deadlineAtMs` is the
+   * call deadline, an absolute epoch-millisecond instant; the shared snapshot load keeps its own budget.
+   */
   async search(
     input: FaraSearch,
     signal: AbortSignal,
-    deadlineAtMs = Date.now() + TOOL_DEADLINE_MS,
+    deadlineAtMs: number,
   ): Promise<FaraSourceResult> {
     const scope = callSignal(signal, deadlineAtMs);
     const entity = input.entity ?? 'registrants';
@@ -405,7 +527,6 @@ export class FaraService {
     const selected = await this.snapshot(entity, scope);
     const registrants =
       entity === 'registrants' ? undefined : await this.snapshot('registrants', scope);
-    const byId = new Map(registrants?.records.map((row) => [row.registration_number, row.status]));
     // Distinct tokens: every row is checked against each token once.
     const tokens = [
       ...new Set(
@@ -422,7 +543,7 @@ export class FaraService {
         'Unknown FARA country/location; use uslobbying_list_reference topic countries.',
         { reason: 'invalid_filter' },
       );
-    const records: FaraRecord[] = [];
+    const matched: FaraRecord[] = [];
     for (const row of selected.records) {
       scope.throwIfAborted();
       if (status !== 'all' && row.status !== status) continue;
@@ -431,13 +552,11 @@ export class FaraService {
         const name = row.name.toLocaleLowerCase('en-US');
         if (!tokens.every((token) => name.includes(token))) continue;
       }
-      const registrantStatus = byId.get(row.registration_number);
-      records.push(
-        registrantStatus
-          ? { ...row, registrant_status: registrantStatus, listing_url: listing(registrantStatus) }
-          : row,
-      );
+      matched.push(row);
     }
+    const { records, notices } = registrants
+      ? joinRegistrantStatus(matched, statusIndex(registrants))
+      : { records: matched, notices: [] };
     const urls = (registrants ? [selected, registrants] : [selected]).map((value) => value.url);
     return {
       records,
@@ -451,14 +570,15 @@ export class FaraService {
         entity === 'short_forms'
           ? 'FARA search uses complete daily snapshots; short-form status is independent of registrant status. Short-form matches are name matches and establish no identity across registrations or with LDA lobbyists.'
           : 'FARA search uses complete daily snapshots; principal status is independent of registrant status.',
+        ...notices,
       ],
     };
   }
 
-  /** Complete country labels from the principal snapshot, without guessed ISO mappings. */
+  /** Complete country labels from the principal snapshot, without guessed ISO mappings, by the call deadline. */
   async countries(
     signal: AbortSignal,
-    deadlineAtMs = Date.now() + TOOL_DEADLINE_MS,
+    deadlineAtMs: number,
   ): Promise<{ countries: string[]; retrieved_at: string; source_urls: string[] }> {
     const snapshot = await this.snapshot('foreign_principals', callSignal(signal, deadlineAtMs));
     return {
@@ -470,11 +590,15 @@ export class FaraService {
     };
   }
 
-  /** Fetch only the requested live collection; the acquisition layer retains its result. */
+  /**
+   * Fetch only the requested live collection, then join registrant status from the cached registrant snapshot
+   * (one request when cold); the acquisition layer retains the result. Every request, the status read included,
+   * ends by the call deadline `deadlineAtMs`.
+   */
   async detail(
     input: FaraDetail,
     signal: AbortSignal,
-    deadlineAtMs = Date.now() + TOOL_DEADLINE_MS,
+    deadlineAtMs: number,
   ): Promise<FaraSourceResult> {
     const scope = callSignal(signal, deadlineAtMs);
     const id = IdSchema.parse(input.registration_number);
@@ -500,6 +624,7 @@ export class FaraService {
         Math.max(1, deadlineAtMs - Date.now()),
         (bytes, _response, parseSignal, acquiredUrl): FaraRecord[] => {
           if (!sourceUrls.includes(acquiredUrl)) sourceUrls.push(acquiredUrl);
+          // Live JSON is genuinely ISO-8859-1: it escapes every character above U+00FF.
           const text = Buffer.from(bytes).toString('latin1');
           if (/^\s*<(?:!DOCTYPE\s+html|html[\s>])/i.test(text))
             throw serviceUnavailable('FARA returned HTML instead of JSON.', {
@@ -582,17 +707,35 @@ export class FaraService {
       );
       records.push(...result);
     }
+    const retrievedAt = new Date().toISOString();
+    // An empty active principal or short-form collection still reads the status its note names.
+    const emptyActive =
+      records.length === 0 && status === 'active' && detail !== 'documents' ? detail : undefined;
+    const registrants =
+      records.length > 0 || emptyActive
+        ? await this.registrantsWithin(scope, deadlineAtMs)
+        : undefined;
+    const index = registrants && statusIndex(registrants);
+    const joined = joinRegistrantStatus(records, index);
     return {
-      records,
+      records: joined.records,
       status,
-      retrieved_at: new Date().toISOString(),
-      source_urls: sourceUrls,
+      retrieved_at: retrievedAt,
+      source_urls: registrants ? [...sourceUrls, registrants.url] : sourceUrls,
+      ...(registrants && {
+        snapshot_retrieved_at: registrants.retrievedAt,
+        snapshot_source_urls: [registrants.url],
+        ...(registrants.lastModified !== undefined && {
+          snapshot_last_modified: registrants.lastModified,
+        }),
+      }),
       notices:
         records.length === 0
           ? [
               'An empty FARA detail collection does not establish that the registration never existed.',
+              ...(emptyActive ? [emptyActiveNote(id, emptyActive, index)] : []),
             ]
-          : [],
+          : joined.notices,
     };
   }
 }

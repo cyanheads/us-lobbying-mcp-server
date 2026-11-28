@@ -1,6 +1,11 @@
 /** @fileoverview Typed analytical rows and complete-scope finalization. @module mcp-server/tools/definitions/lda/analytics */
-import { type Context, z } from '@cyanheads/mcp-ts-core';
-import { CanvasPointersShape, CoverageSchema, DatasetSchema } from '@/domain/contracts.js';
+import { z } from '@cyanheads/mcp-ts-core';
+import {
+  CanvasPointersShape,
+  CoverageSchema,
+  DatasetSchema,
+  type DeadlineContext,
+} from '@/domain/contracts.js';
 import { type JsonValue, JsonValueSchema } from '@/domain/json.js';
 import { ActivityRowSchema, FilingSchema, GovernmentEntitySchema } from '@/domain/lda.js';
 import { acquire } from '@/services/acquisition/acquisition-service.js';
@@ -316,7 +321,7 @@ function analyticalLists(records: JsonValue[]): Record<string, JsonValue[]> {
  * canvas staging read the complete acquired filings.
  */
 export function analyzeScope(
-  ctx: Context,
+  ctx: DeadlineContext,
   tool: string,
   resolved: Scope,
   cursor: string | undefined,

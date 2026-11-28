@@ -267,6 +267,36 @@ describe('LDA runtime contracts', () => {
       lobbyist_name: 'Person',
     });
   });
+  it('sends specific_issues phrase, OR and exclusion grammar upstream trimmed and intact', async () => {
+    const grammar = '"H.R. 1" OR "HR 1" -export';
+    const output = success(await invoke(searchFilings, { specific_issues: ` ${grammar} ` }));
+    expect(output.effective_filters).toEqual({ specific_issues: grammar, include: [] });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.searchParams.get('filing_specific_lobbying_issues')).toBe(grammar);
+  });
+  it.each([
+    ['lobbyist_covered_position', '"Senate Finance Committee" -health'],
+    ['affiliated_organization_name', 'Microsoft'],
+  ])('sends %s alone as scope under its native name, trimmed and intact', async (key, value) => {
+    const output = success(await invoke(searchFilings, { [key]: ` ${value} ` }));
+    expect(output.effective_filters).toEqual({ [key]: value, include: [] });
+    expect(output.filings).toEqual([]);
+    expect(output.coverage).toMatchObject({ complete: true, records_fetched: 0 });
+    expect(calls).toHaveLength(1);
+    expect(Object.fromEntries(calls[0]!.searchParams)).toEqual({
+      page_size: '25',
+      page: '1',
+      [key]: value,
+    });
+    const advertised = z
+      .object({
+        properties: z.record(z.string(), z.unknown()),
+        required: z.array(z.string()).optional(),
+      })
+      .parse(z.toJSONSchema(searchFilings.input));
+    expect(advertised.properties[key]).toEqual({ type: 'string', description: expect.any(String) });
+    expect(advertised.required ?? []).not.toContain(key);
+  });
   it('returns a completed empty UUID scope without inferring identifier invalidity', async () => {
     const output = success(await invoke(searchFilings, { filing_uuid: uuid(999) }));
     expect(output.filings).toEqual([]);
@@ -397,6 +427,13 @@ describe('LDA runtime contracts', () => {
       'invalid_filter',
     );
   });
+  it.each(['lobbyist_covered_position', 'affiliated_organization_name'])(
+    'rejects a blank-only %s scope as invalid_filter before any request',
+    async (key) => {
+      reason(await invoke(searchFilings, { [key]: ' ' }), 'invalid_filter');
+      expect(calls).toEqual([]);
+    },
+  );
   it('trims optional UUID, calendar and decimal grammar before validation and omits blanks', async () => {
     const output = success(
       await invoke(searchFilings, {
@@ -937,6 +974,43 @@ describe('LDA runtime contracts', () => {
     expect(output.coverage).toMatchObject({ complete: true, pages_fetched: 3, unique_records: 75 });
     expect(output.output_complete).toBe(true);
   });
+  it('re-sends covered-position and affiliate filters on continuation and rejects a changed one', async () => {
+    respond = (url) => {
+      const n = Number(url.searchParams.get('page'));
+      const next = new URL(url);
+      next.searchParams.set('page', String(n + 1));
+      return Response.json(page([filing(n)], n < 2 ? String(next) : null));
+    };
+    const first = success(
+      await invoke(searchFilings, {
+        lobbyist_covered_position: '"Ways and Means"',
+        affiliated_organization_name: 'Microsoft',
+      }),
+    );
+    expect(first.coverage).toMatchObject({ complete: false, pages_fetched: 1 });
+    const last = success(await invoke(searchFilings, { cursor: first.next_cursor }));
+    expect(last.coverage).toMatchObject({ complete: true, pages_fetched: 2 });
+    expect(last.filings).toEqual([expect.objectContaining({ filing_uuid: uuid(2) })]);
+    expect(
+      calls.map((url) => [
+        url.searchParams.get('page'),
+        url.searchParams.get('lobbyist_covered_position'),
+        url.searchParams.get('affiliated_organization_name'),
+      ]),
+    ).toEqual([
+      ['1', '"Ways and Means"', 'Microsoft'],
+      ['2', '"Ways and Means"', 'Microsoft'],
+    ]);
+    for (const changed of [
+      { lobbyist_covered_position: '"Senate Finance Committee"' },
+      { affiliated_organization_name: 'Microsoft Corp.' },
+    ])
+      reason(
+        await invoke(searchFilings, { cursor: first.next_cursor, ...changed }),
+        'cursor_invalid',
+      );
+    expect(calls).toHaveLength(2);
+  });
   it('selects amendments before issue filtering and emits no analytical rows while collecting', async () => {
     respond = (url) => {
       const next = new URL(url);
@@ -1144,4 +1218,37 @@ describe('LDA runtime contracts', () => {
     const removed = await invoke(searchFilings, { record_handle: 'handle', filing_year: 2024 });
     expect(removed.data).toMatchObject({ error: { code: -32602 } });
   });
+});
+describe('year ceiling across the UTC new year', () => {
+  it.each([
+    { tool: searchFilings, input: { filing_year: 2027 }, field: 'filing_year' },
+    {
+      tool: searchLobbyists,
+      input: { mode: 'activity', lobbyist_id: '7', filing_year: 2027 },
+      field: 'filing_year',
+      // Evidence carries the parent filing_year, so the output schema's year is exercised too.
+      rows: [filing(1, { filing_year: 2027 })],
+    },
+    { tool: getContributions, input: { filing_year: 2027 }, field: 'filing_year' },
+    {
+      tool: getClientProfile,
+      input: { mode: 'profile', client_ids: ['2'], years: [2027] },
+      field: 'years.0',
+    },
+    { tool: getIssueSpending, input: { issue_code: 'TEC', years: [2027] }, field: 'years.0' },
+  ])(
+    '$tool.name rejects 2027 before midnight UTC and serves it after, in the same process',
+    async ({ tool, input, field, rows = [] }) => {
+      respond = () => Response.json(page(rows));
+      vi.setSystemTime(new Date('2026-12-31T23:59:59.999Z'));
+      const before = await invoke(tool, input);
+      expect(before.data).toMatchObject({ error: { code: -32602 } });
+      expect(before.text).toContain(`${field}: Too big: expected number to be <=2026`);
+      expect(calls).toEqual([]);
+      vi.setSystemTime(new Date('2027-01-01T00:00:00.000Z'));
+      const after = success(await invoke(tool, input));
+      expect(after.effective_filters).toMatchObject(input);
+      if (rows.length) expect(after.evidence).toMatchObject([{ filing_year: 2027 }]);
+    },
+  );
 });

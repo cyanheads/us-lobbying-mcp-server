@@ -1,6 +1,7 @@
 /** @fileoverview Real FARA parsing, transport, cache and cancellation contracts at the fetch seam. @module tests/services/fara/fara-service */
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TOOL_DEADLINE_MS } from '../../../src/domain/contracts.js';
 import { FaraRecordSchema } from '../../../src/domain/fara.js';
 import {
   latin1,
@@ -9,11 +10,23 @@ import {
   settle,
   shortForm,
   snapshotResponse,
+  WINDOWS_1252_HIGH,
+  windows1252,
   xmlResponse,
 } from './fixtures.js';
 
 let module: typeof import('../../../src/services/fara/fara-service.js');
 const signal = () => new AbortController().signal;
+/** A call deadline fixed now, as `withToolDeadline` fixes it at handler entry. */
+const deadline = () => Date.now() + TOOL_DEADLINE_MS;
+const ACTIVE = 'https://efile.fara.gov/api/v1/Registrants/html/Active';
+const TERMINATED = 'https://efile.fara.gov/api/v1/Registrants/html/Terminated';
+const REGISTRANTS_ZIP = '/bulk/zip/FARA_All_Registrants.xml.zip';
+const unknown = (count: number, total: number, why: string) =>
+  `Registrant status is unknown for ${count} of ${total} records: ${why}. Those records omit registrant_status and carry the default Active registrant listing_url, which does not state their registrant's status.`;
+const UNREAD = 'the daily registrant snapshot could not be read';
+const ABSENT = 'their registration is absent from the daily registrant snapshot';
+const CONFLICTING = "their registration's rows in the daily registrant snapshot disagree on status";
 beforeEach(async () => {
   vi.resetModules();
   vi.useFakeTimers();
@@ -23,6 +36,7 @@ beforeEach(async () => {
 afterEach(() => {
   module.disposeFaraPacer();
   vi.useRealTimers();
+  vi.restoreAllMocks();
 });
 function boundary(respond: (url: URL, init?: RequestInit) => Response | Promise<Response>) {
   const calls: { url: URL; init?: RequestInit; at: number }[] = [];
@@ -36,23 +50,23 @@ function boundary(respond: (url: URL, init?: RequestInit) => Response | Promise<
 }
 
 describe('complete XML snapshots', () => {
-  it('preserves every row, Latin-1 C1 bytes, entities, multiline fields, raw unknowns and leading zeroes', async () => {
+  it('preserves every row, Windows-1252 bytes, entities, multiline fields, raw unknowns and leading zeroes', async () => {
     const { service, calls } = boundary(() =>
       snapshotResponse(
         'registrants',
         registrant(
           '000123',
-          'Caf\u00e9 \u0080 &amp; &quot;firm&quot;\nsecond line',
+          'Caf\u00e9 \u20ac Land O\u2019 Lakes &amp; &quot;firm&quot;\nsecond line',
           '',
           '<ZIP>00120-0001</ZIP><future><value>raw</value></future>',
         ) + registrant('9', 'Terminated', '04/01/2024'),
       ),
     );
-    const result = await settle(service.search({ status: 'all' }, signal()));
+    const result = await settle(service.search({ status: 'all' }, signal(), deadline()));
     expect(result.records).toHaveLength(2);
     expect(result.records[0]).toMatchObject({
       registration_number: '000123',
-      name: 'Caf\u00e9 \u0080 & "firm"\nsecond line',
+      name: 'Caf\u00e9 \u20ac Land O\u2019 Lakes & "firm"\nsecond line',
       status: 'active',
       registration_date: '2024-02-29',
       registration_date_raw: '02/29/2024',
@@ -71,6 +85,98 @@ describe('complete XML snapshots', () => {
       redirect: 'manual',
       headers: { Accept: 'application/zip' },
     });
+  });
+  it('decodes every snapshot byte 0x80-0x9F as Windows-1252, the five undefined bytes as their C1 code points', async () => {
+    const [head = '', tail = ''] = `<REGISTRANTS>${registrant('1', 'NAME')}</REGISTRANTS>`.split(
+      'NAME',
+    );
+    const high = Uint8Array.from({ length: 32 }, (_, offset) => 0x80 + offset);
+    const { service } = boundary(() =>
+      xmlResponse(
+        'Registrants',
+        Uint8Array.from([...windows1252(`${head}Café `), ...high, ...windows1252(tail)]),
+      ),
+    );
+    const [record] = (await settle(service.search({}, signal(), deadline()))).records;
+    expect(record?.name).toBe(`Café ${WINDOWS_1252_HIGH}`);
+    expect([...(record?.name ?? '')]).toHaveLength(5 + 32);
+    expect(record?.name).not.toContain('�');
+    expect(
+      [0x81, 0x8d, 0x8f, 0x90, 0x9d].map((byte) => record?.name.codePointAt(byte - 0x7b)),
+    ).toEqual([0x81, 0x8d, 0x8f, 0x90, 0x9d]);
+  });
+  it('matches a curly apostrophe literally and agrees with live detail on an en dash name', async () => {
+    const apex = 'AGÊNCIA DE PROMOÇÃO DE EXPORTAÇÕES DO BRASIL – APEX-BRASIL';
+    const { service } = boundary((url) =>
+      url.pathname.startsWith('/api/')
+        ? // Live JSON escapes characters above U+00FF, as FARA sends 7766's dash.
+          new Response(
+            latin1(
+              JSON.stringify({ ROWSET: { ROW: { REG_NUMBER: 7766, FP_NAME: apex } } }).replace(
+                '–',
+                '\\u2013',
+              ),
+            ),
+          )
+        : archive(url) === 'foreign_principals'
+          ? snapshotResponse(
+              'foreign_principals',
+              principal('7791', 'Prosecutor General’s Office of the Republic of Kazakhstan') +
+                principal('7766', apex),
+            )
+          : snapshotResponse(
+              'registrants',
+              registrant('7791', 'Firm') + registrant('7766', 'Firm'),
+            ),
+    );
+    const search = (name_contains: string) =>
+      settle(
+        service.search(
+          { entity: 'foreign_principals', name_contains, status: 'all' },
+          signal(),
+          deadline(),
+        ),
+      );
+    expect((await search('prosecutor general’s')).records).toMatchObject([
+      {
+        registration_number: '7791',
+        name: 'Prosecutor General’s Office of the Republic of Kazakhstan',
+      },
+    ]);
+    const [hit] = (await search('APEX-BRASIL')).records;
+    const [live] = (
+      await settle(service.detail({ registration_number: '7766' }, signal(), deadline()))
+    ).records;
+    expect(hit?.name).toBe(apex);
+    expect(live?.name).toBe(hit?.name);
+  });
+  it('keeps decoding live detail JSON as ISO-8859-1, raw C1 bytes included', async () => {
+    const name = `Café ${String.fromCharCode(...Array.from({ length: 32 }, (_, offset) => 0x80 + offset))}`;
+    const { service } = boundary((url) =>
+      url.pathname.startsWith('/api/')
+        ? new Response(
+            latin1(JSON.stringify({ ROWSET: { ROW: { REG_NUMBER: 1, FP_NAME: name } } })),
+          )
+        : new Response('missing', { status: 404 }),
+    );
+    const [record] = (
+      await settle(service.detail({ registration_number: '1' }, signal(), deadline()))
+    ).records;
+    expect(record?.name).toBe(name);
+  });
+  it('lists each registrant search record under its own status, without a separate registrant_status', async () => {
+    const { service } = boundary(() =>
+      snapshotResponse(
+        'registrants',
+        registrant('1', 'Active firm') + registrant('2', 'Terminated firm', '01/01/2025'),
+      ),
+    );
+    const { records } = await settle(service.search({ status: 'all' }, signal(), deadline()));
+    expect(records.map((row) => [row.status, row.listing_url])).toEqual([
+      ['active', ACTIVE],
+      ['terminated', TERMINATED],
+    ]);
+    expect(records.some((row) => 'registrant_status' in row)).toBe(false);
   });
   it('filters the complete principal snapshot and joins independent registrant status', async () => {
     const { service, calls } = boundary((url) =>
@@ -95,6 +201,7 @@ describe('complete XML snapshots', () => {
           status: 'active',
         },
         signal(),
+        deadline(),
       ),
     );
     expect(result.records).toHaveLength(1);
@@ -106,13 +213,20 @@ describe('complete XML snapshots', () => {
     });
     expect(calls).toHaveLength(2);
     await expect(
-      settle(service.search({ entity: 'foreign_principals', country: 'CA' }, signal())),
+      settle(service.search({ entity: 'foreign_principals', country: 'CA' }, signal(), deadline())),
     ).rejects.toMatchObject({ data: { reason: 'invalid_filter' } });
-    expect((await settle(service.countries(signal()))).countries).toEqual(['Canada', 'France']);
+    expect((await settle(service.countries(signal(), deadline()))).countries).toEqual([
+      'Canada',
+      'France',
+    ]);
     expect(
       (
         await settle(
-          service.search({ entity: 'foreign_principals', status: 'terminated' }, signal()),
+          service.search(
+            { entity: 'foreign_principals', status: 'terminated' },
+            signal(),
+            deadline(),
+          ),
         )
       ).records.map((record) => record.registration_number),
     ).toEqual(['03']);
@@ -125,7 +239,7 @@ describe('complete XML snapshots', () => {
     '<html>unavailable</html>',
   ])('rejects unsafe or malformed XML without retry: %s', async (xml) => {
     const { service, calls } = boundary(() => xmlResponse('Registrants', xml));
-    await expect(settle(service.search({}, signal()))).rejects.toMatchObject({
+    await expect(settle(service.search({}, signal(), deadline()))).rejects.toMatchObject({
       data: { reason: 'source_schema_changed' },
     });
     expect(calls).toHaveLength(1);
@@ -140,7 +254,7 @@ describe('complete XML snapshots', () => {
         ),
       );
       const outcome = await settle(
-        service.search({}, signal()).then(
+        service.search({}, signal(), deadline()).then(
           (value) => ({ value }),
           (error) => ({ error }),
         ),
@@ -153,7 +267,7 @@ describe('complete XML snapshots', () => {
         );
     },
   );
-  it('normalizes every principal snapshot field and keeps its own listing when unjoined', async () => {
+  it('normalizes every principal snapshot field and discloses an unjoined registrant status as unknown', async () => {
     const { service, calls } = boundary((url) =>
       url.pathname.includes('ForeignPrincipals')
         ? snapshotResponse(
@@ -163,7 +277,7 @@ describe('complete XML snapshots', () => {
         : snapshotResponse('registrants', registrant('05', 'Unrelated firm')),
     );
     const result = await settle(
-      service.search({ entity: 'foreign_principals', status: 'all' }, signal()),
+      service.search({ entity: 'foreign_principals', status: 'all' }, signal(), deadline()),
     );
     expect(result.records).toEqual([
       {
@@ -177,7 +291,7 @@ describe('complete XML snapshots', () => {
         termination_date: '2025-01-01',
         registrant_name: 'Synthetic firm',
         country: 'France',
-        listing_url: 'https://efile.fara.gov/api/v1/Registrants/html/Terminated',
+        listing_url: ACTIVE,
         raw: {
           Registration_number: '04',
           Foreign_principal: 'Synthetic principal',
@@ -192,6 +306,7 @@ describe('complete XML snapshots', () => {
       'https://efile.fara.gov/bulk/zip/FARA_All_ForeignPrincipals.xml.zip',
       'https://efile.fara.gov/bulk/zip/FARA_All_Registrants.xml.zip',
     ]);
+    expect(result.notices).toContain(unknown(1, 1, ABSENT));
     expect(calls).toHaveLength(2);
   });
   it.each([
@@ -205,7 +320,7 @@ describe('complete XML snapshots', () => {
     ],
   ] as const)('fails closed on a nameless %s row', async (entity, row) => {
     const { service, calls } = boundary(() => snapshotResponse(entity, row));
-    await expect(settle(service.search({ entity }, signal()))).rejects.toMatchObject({
+    await expect(settle(service.search({ entity }, signal(), deadline()))).rejects.toMatchObject({
       data: { reason: 'source_schema_changed' },
     });
     expect(calls).toHaveLength(1);
@@ -214,7 +329,7 @@ describe('complete XML snapshots', () => {
     const { service } = boundary(() =>
       snapshotResponse('registrants', registrant('1', 'Synthetic', '02/30/2024')),
     );
-    const result = await settle(service.search({ status: 'all' }, signal()));
+    const result = await settle(service.search({ status: 'all' }, signal(), deadline()));
     expect(result.records[0]?.termination_date_raw).toBe('02/30/2024');
     expect(result.records[0]).not.toHaveProperty('termination_date');
   });
@@ -271,6 +386,7 @@ describe('short-form snapshot search', () => {
       service.search(
         { entity: 'short_forms', name_contains: 'synthetica', status: 'all' },
         signal(),
+        deadline(),
       ),
     );
     expect(all.records.map((row) => row.registration_number)).toEqual(['7108', '6103', '5926']);
@@ -307,7 +423,7 @@ describe('short-form snapshot search', () => {
       'FARA search uses complete daily snapshots; short-form status is independent of registrant status. Short-form matches are name matches and establish no identity across registrations or with LDA lobbyists.',
     ]);
     const active = await settle(
-      service.search({ entity: 'short_forms', name_contains: 'synthetica' }, signal()),
+      service.search({ entity: 'short_forms', name_contains: 'synthetica' }, signal(), deadline()),
     );
     expect(active.status).toBe('active');
     expect(active.records).toEqual([]);
@@ -322,6 +438,7 @@ describe('short-form snapshot search', () => {
             service.search(
               { entity: 'short_forms', name_contains: query, status: 'all' },
               signal(),
+              deadline(),
             ),
           )
         ).records.map((row) => row.registration_number),
@@ -333,8 +450,10 @@ describe('short-form snapshot search', () => {
       registrants: firms,
       foreign_principals: principal('7108', 'Synthetic principal'),
     });
-    await settle(service.search({ status: 'all' }, signal()));
-    await settle(service.search({ entity: 'foreign_principals', status: 'all' }, signal()));
+    await settle(service.search({ status: 'all' }, signal(), deadline()));
+    await settle(
+      service.search({ entity: 'foreign_principals', status: 'all' }, signal(), deadline()),
+    );
     expect(calls.map((call) => call.url.href)).toEqual([
       ZIP('Registrants'),
       ZIP('ForeignPrincipals'),
@@ -350,7 +469,9 @@ describe('short-form snapshot search', () => {
         twin,
       registrants: registrant('7426', 'Firm') + registrant('1676', 'Old firm', '01/01/1990'),
     });
-    const all = await settle(service.search({ entity: 'short_forms', status: 'all' }, signal()));
+    const all = await settle(
+      service.search({ entity: 'short_forms', status: 'all' }, signal(), deadline()),
+    );
     expect(all.records.map((row) => row.registration_number)).toEqual([
       '7426',
       '1676',
@@ -381,6 +502,7 @@ describe('short-form snapshot search', () => {
             service.search(
               { entity: 'short_forms', name_contains: query, status: 'all' },
               signal(),
+              deadline(),
             ),
           )
         ).records.map((row) => row.registration_number),
@@ -393,9 +515,10 @@ describe('short-form snapshot search', () => {
         shortForm('200', { first: 'Unjoined', last: 'Person', date: '01/01/2020' }),
       registrants: registrant('100', 'Terminated firm', '01/01/2025'),
     });
-    const [joined, unjoined] = (
-      await settle(service.search({ entity: 'short_forms', name_contains: 'person' }, signal()))
-    ).records;
+    const result = await settle(
+      service.search({ entity: 'short_forms', name_contains: 'person' }, signal(), deadline()),
+    );
+    const [joined, unjoined] = result.records;
     expect(joined).toMatchObject({
       status: 'active',
       registrant_status: 'terminated',
@@ -406,11 +529,39 @@ describe('short-form snapshot search', () => {
       listing_url: 'https://efile.fara.gov/api/v1/Registrants/html/Active',
     });
     expect(unjoined).not.toHaveProperty('registrant_status');
+    expect(result.notices).toContain(unknown(1, 2, ABSENT));
+  });
+  it('treats registrations whose snapshot rows disagree as unknown, and agreeing duplicates as known', async () => {
+    const { service } = snapshots({
+      short_forms:
+        shortForm('100', { first: 'Split', last: 'Person' }) +
+        shortForm('200', { first: 'Twin', last: 'Person' }) +
+        shortForm('300', { first: 'Absent', last: 'Person' }),
+      registrants:
+        registrant('100', 'Firm', '01/01/2025') +
+        registrant('100', 'Firm') +
+        registrant('200', 'Firm', '08/01/2008') +
+        registrant('200', 'Firm', '09/19/2006'),
+    });
+    const result = await settle(
+      service.search({ entity: 'short_forms', name_contains: 'person' }, signal(), deadline()),
+    );
+    const [split, twin, absent] = result.records;
+    expect(split).not.toHaveProperty('registrant_status');
+    expect(split?.listing_url).toBe(ACTIVE);
+    expect(twin).toMatchObject({ registrant_status: 'terminated', listing_url: TERMINATED });
+    expect(absent).not.toHaveProperty('registrant_status');
+    expect(absent?.listing_url).toBe(ACTIVE);
+    expect(result.notices).toEqual([
+      'FARA search uses complete daily snapshots; short-form status is independent of registrant status. Short-form matches are name matches and establish no identity across registrations or with LDA lobbyists.',
+      unknown(1, 3, ABSENT),
+      unknown(1, 3, CONFLICTING),
+    ]);
   });
   it('rejects a country filter on short forms before any download', async () => {
     const { service, calls } = snapshots({});
     await expect(
-      service.search({ entity: 'short_forms', country: 'Canada' }, signal()),
+      service.search({ entity: 'short_forms', country: 'Canada' }, signal(), deadline()),
     ).rejects.toMatchObject({ data: { reason: 'invalid_filter' } });
     expect(calls).toEqual([]);
   });
@@ -477,13 +628,15 @@ describe('short-form snapshot search', () => {
     ] as const;
     const pick = (row: Record<string, unknown> | undefined) =>
       Object.fromEntries(fields.flatMap((key) => (row && key in row ? [[key, row[key]]] : [])));
-    const hits = (await settle(service.search({ entity: 'short_forms', status: 'all' }, signal())))
-      .records;
+    const hits = (
+      await settle(service.search({ entity: 'short_forms', status: 'all' }, signal(), deadline()))
+    ).records;
     for (const hit of hits) {
       const detail = await settle(
         service.detail(
           { detail: 'short_forms', registration_number: hit.registration_number, status: 'all' },
           signal(),
+          deadline(),
         ),
       );
       expect(detail.records).toHaveLength(1);
@@ -518,12 +671,13 @@ describe('live detail shapes', () => {
         : Response.json({ ROWSET: { ROW: raw } }),
     );
     const result = await settle(
-      service.detail({ detail: 'documents', registration_number: '5931' }, signal()),
+      service.detail({ detail: 'documents', registration_number: '5931' }, signal(), deadline()),
     );
     expect(result.records[0]?.raw).toEqual(raw);
     expect(result.source_urls).toEqual(['https://efile.fara.gov/api/v1/RegDocs/json/5931', target]);
-    expect(calls.map((call) => call.url.href)).toEqual(result.source_urls);
-    expect(calls.map((call) => call.at - calls[0]!.at)).toEqual([0, 4100]);
+    // The registrant status read follows the collection; this fake answers it with JSON, so it degrades.
+    expect(calls.map((call) => call.url.href)).toEqual([...result.source_urls, ZIP('Registrants')]);
+    expect(calls.map((call) => call.at - calls[0]!.at)).toEqual([0, 4100, 8200]);
     expect(calls.every((call) => call.init?.redirect === 'manual')).toBe(true);
   });
   it.each([
@@ -542,7 +696,9 @@ describe('live detail shapes', () => {
       () => new Response(null, { status: 302, headers: { Location: location } }),
     );
     await expect(
-      settle(service.detail({ detail: 'documents', registration_number: '5931' }, signal())),
+      settle(
+        service.detail({ detail: 'documents', registration_number: '5931' }, signal(), deadline()),
+      ),
     ).rejects.toMatchObject({ data: { reason: 'source_schema_changed', retryable: false } });
     expect(calls).toHaveLength(1);
   });
@@ -551,7 +707,9 @@ describe('live detail shapes', () => {
       () => new Response(null, { status: 302, headers: { Location: target } }),
     );
     await expect(
-      settle(service.detail({ detail: 'documents', registration_number: '5931' }, signal())),
+      settle(
+        service.detail({ detail: 'documents', registration_number: '5931' }, signal(), deadline()),
+      ),
     ).rejects.toMatchObject({ data: { reason: 'source_schema_changed', retryable: false } });
     expect(calls).toHaveLength(2);
   });
@@ -564,7 +722,7 @@ describe('live detail shapes', () => {
         : Response.json({ ROWSET: '' }),
     );
     const result = await settle(
-      service.detail({ detail: 'documents', registration_number: id }, signal()),
+      service.detail({ detail: 'documents', registration_number: id }, signal(), deadline()),
     );
     expect(result.records).toEqual([]);
     expect(result.notices.join(' ')).toContain('does not establish');
@@ -589,7 +747,11 @@ describe('live detail shapes', () => {
       expect(
         (
           await settle(
-            service.detail({ detail: 'documents', registration_number: '5931' }, signal()),
+            service.detail(
+              { detail: 'documents', registration_number: '5931' },
+              signal(),
+              deadline(),
+            ),
           )
         ).records,
       ).toEqual([]);
@@ -609,7 +771,9 @@ describe('live detail shapes', () => {
         : Response.json({ unsupported: [] }),
     );
     await expect(
-      settle(service.detail({ detail: 'documents', registration_number: '5931' }, signal())),
+      settle(
+        service.detail({ detail: 'documents', registration_number: '5931' }, signal(), deadline()),
+      ),
     ).rejects.toMatchObject({ data: { reason: 'source_schema_changed', retryable: false } });
     expect(calls).toHaveLength(2);
   });
@@ -628,8 +792,15 @@ describe('live detail shapes', () => {
       );
     });
     expect(
-      (await settle(service.detail({ detail: 'documents', registration_number: '5931' }, signal())))
-        .records,
+      (
+        await settle(
+          service.detail(
+            { detail: 'documents', registration_number: '5931' },
+            signal(),
+            deadline(),
+          ),
+        )
+      ).records,
     ).toEqual([]);
     expect(calls).toHaveLength(4);
   });
@@ -655,7 +826,7 @@ describe('live detail shapes', () => {
         () => new Response(null, { status: 302, headers: { Location: target } }),
       );
       await expect(
-        settle(service.detail({ detail, registration_number: '5931' }, signal())),
+        settle(service.detail({ detail, registration_number: '5931' }, signal(), deadline())),
       ).rejects.toMatchObject({ data: { reason: 'source_schema_changed', retryable: false } });
       expect(calls).toHaveLength(1);
       expect(calls[0]?.init?.redirect).toBe('manual');
@@ -667,7 +838,7 @@ describe('live detail shapes', () => {
       () => new Response(null, { status: 302, headers: { Location: target } }),
     );
     const pending = service
-      .detail({ detail: 'documents', registration_number: '5931' }, controller.signal)
+      .detail({ detail: 'documents', registration_number: '5931' }, controller.signal, deadline())
       .catch((error) => error);
     await vi.advanceTimersByTimeAsync(0);
     expect(calls).toHaveLength(1);
@@ -706,7 +877,7 @@ describe('live detail shapes', () => {
           ),
       );
       const singleton = await settle(
-        service.detail({ detail, registration_number: '00012' }, signal()),
+        service.detail({ detail, registration_number: '00012' }, signal(), deadline()),
       );
       expect(singleton.records[0]?.registration_number).toBe('00012');
       expect(singleton.records[0]?.raw).toEqual(makeRow('00012'));
@@ -717,10 +888,16 @@ describe('live detail shapes', () => {
         expect(singleton.records[0]?.date_stamped).toBe('2024-02-29');
       }
       array = true;
-      const rows = await settle(service.detail({ detail, registration_number: '00012' }, signal()));
+      const rows = await settle(
+        service.detail({ detail, registration_number: '00012' }, signal(), deadline()),
+      );
       expect(rows.records.map((row) => row.registration_number)).toEqual(['12', '00012']);
       expect(rows.records.every((row) => FaraRecordSchema.safeParse(row).success)).toBe(true);
-      expect(calls.every((call) => call.url.pathname.endsWith('/00012'))).toBe(true);
+      expect(
+        calls.every(
+          (call) => call.url.pathname.endsWith('/00012') || call.url.pathname === REGISTRANTS_ZIP,
+        ),
+      ).toBe(true);
     },
   );
   it.each(['foreign_principals', 'short_forms', 'documents'] as const)(
@@ -741,7 +918,7 @@ describe('live detail shapes', () => {
               };
       const { service } = boundary(() => Response.json({ ROWSET: { ROW: row } }));
       const result = await settle(
-        service.detail({ detail, registration_number: '5926' }, signal()),
+        service.detail({ detail, registration_number: '5926' }, signal(), deadline()),
       );
       const [record] = result.records;
       expect(record?.registrant_name).toBe('5926');
@@ -768,13 +945,14 @@ describe('live detail shapes', () => {
         }),
       );
       const result = await settle(
-        service.detail({ detail, registration_number: '1', status: 'all' }, signal()),
+        service.detail({ detail, registration_number: '1', status: 'all' }, signal(), deadline()),
       );
       expect(result.records.map((row) => row.status)).toEqual(['active', 'terminated']);
       const noun = detail === 'short_forms' ? 'ShortFormRegistrants' : 'ForeignPrincipals';
       expect(calls.map((call) => call.url.pathname)).toEqual([
         `/api/v1/${noun}/json/Active/1`,
         `/api/v1/${noun}/json/Terminated/1`,
+        REGISTRANTS_ZIP,
       ]);
     },
   );
@@ -793,7 +971,7 @@ describe('live detail shapes', () => {
       }),
     );
     const result = await settle(
-      service.detail({ registration_number: '7108', status: 'all' }, signal()),
+      service.detail({ registration_number: '7108', status: 'all' }, signal(), deadline()),
     );
     expect(result.records[1]).toMatchObject({
       status: 'terminated',
@@ -823,6 +1001,7 @@ describe('live detail shapes', () => {
       service.detail(
         { detail: 'short_forms', registration_number: '7108', status: 'terminated' },
         signal(),
+        deadline(),
       ),
     );
     expect(result.records[0]).toMatchObject({
@@ -845,7 +1024,9 @@ describe('live detail shapes', () => {
     'accepts ROWSET-empty %s without asserting registration absence',
     async (detail) => {
       const { service } = boundary(() => Response.json({ ROWSET: '' }));
-      const result = await settle(service.detail({ detail, registration_number: '1' }, signal()));
+      const result = await settle(
+        service.detail({ detail, registration_number: '1' }, signal(), deadline()),
+      );
       expect(result.records).toEqual([]);
       expect(result.notices.join(' ')).toContain('does not establish');
     },
@@ -855,7 +1036,11 @@ describe('live detail shapes', () => {
     async (status) => {
       const { service, calls } = boundary(() => Response.json({ ROWSET: '' }));
       await expect(
-        service.detail({ detail: 'documents', registration_number: '1', status }, signal()),
+        service.detail(
+          { detail: 'documents', registration_number: '1', status },
+          signal(),
+          deadline(),
+        ),
       ).rejects.toMatchObject({ data: { reason: 'invalid_filter' } });
       expect(calls).toEqual([]);
     },
@@ -868,10 +1053,445 @@ describe('live detail shapes', () => {
   ])('rejects fully-read malformed detail without retry: %s', async (body) => {
     const { service, calls } = boundary(() => new Response(body));
     await expect(
-      settle(service.detail({ registration_number: '1' }, signal())),
+      settle(service.detail({ registration_number: '1' }, signal(), deadline())),
     ).rejects.toMatchObject({ data: { reason: 'source_schema_changed' } });
     expect(calls).toHaveLength(1);
   });
+});
+
+type Collection = 'foreign_principals' | 'short_forms' | 'documents';
+/** The single-arm request path of each collection for registration `id`. */
+const PRIMARY: Record<Collection, (id: string) => string> = {
+  foreign_principals: (id) => `/api/v1/ForeignPrincipals/json/Active/${id}`,
+  short_forms: (id) => `/api/v1/ShortFormRegistrants/json/Active/${id}`,
+  documents: (id) => `/api/v1/RegDocs/json/${id}`,
+};
+function liveRow(detail: Collection, id: string): Record<string, unknown> {
+  return detail === 'foreign_principals'
+    ? { REG_NUMBER: Number(id), FP_NAME: 'Synthetic principal' }
+    : detail === 'short_forms'
+      ? { REG_NUMBER: Number(id), SF_FIRST_NAME: 'Avery T', SF_LAST_NAME: 'Synthetica' }
+      : {
+          REGISTRATION_NUMBER: Number(id),
+          DOCUMENT_TYPE: 'Supplement',
+          URL: `https://efile.fara.gov/docs/${id}.pdf`,
+        };
+}
+/** Serve one live row per collection request and answer the registrant snapshot with `snapshot`. */
+function detailBoundary(
+  detail: Collection,
+  id: string,
+  snapshot: (init?: RequestInit) => Response | Promise<Response>,
+) {
+  return boundary((url, init) =>
+    url.pathname.startsWith('/bulk/')
+      ? snapshot(init)
+      : Response.json({ ROWSET: { ROW: liveRow(detail, id) } }),
+  );
+}
+/** A response whose body never arrives and errors only when its exchange aborts. */
+function stalledBody(init?: RequestInit): Response {
+  const exchange = init?.signal;
+  return new Response(
+    new ReadableStream({
+      start(controller) {
+        exchange?.addEventListener('abort', () => controller.error(exchange.reason), {
+          once: true,
+        });
+      },
+    }),
+  );
+}
+/** Flush promise turns without advancing fake time. */
+async function turns(until: () => boolean) {
+  for (let turn = 0; turn < 50 && !until(); turn++) await vi.advanceTimersByTimeAsync(0);
+}
+
+describe('detail registrant status', () => {
+  it.each([
+    ['foreign_principals', '7108', 'terminated', TERMINATED],
+    ['short_forms', '7108', 'terminated', TERMINATED],
+    ['documents', '7108', 'terminated', TERMINATED],
+    ['foreign_principals', '7795', 'active', ACTIVE],
+    ['short_forms', '7795', 'active', ACTIVE],
+    ['documents', '7795', 'active', ACTIVE],
+  ] as const)(
+    'joins %s detail of registration %s with registrant status %s, read after the collection',
+    async (detail, id, status, listing) => {
+      const { service, calls } = detailBoundary(detail, id, () =>
+        snapshotResponse('registrants', firms),
+      );
+      const result = await settle(
+        service.detail({ detail, registration_number: id }, signal(), deadline()),
+      );
+      expect(result.records).toHaveLength(1);
+      expect(result.records[0]).toMatchObject({
+        registration_number: id,
+        registrant_status: status,
+        listing_url: listing,
+      });
+      expect(FaraRecordSchema.safeParse(result.records[0]).success).toBe(true);
+      expect(calls.map((call) => call.url.pathname)).toEqual([
+        PRIMARY[detail](id),
+        REGISTRANTS_ZIP,
+      ]);
+      expect(calls.map((call) => call.at - calls[0]!.at)).toEqual([0, 4100]);
+      expect(result).toMatchObject({
+        source_urls: [`https://efile.fara.gov${PRIMARY[detail](id)}`, ZIP('Registrants')],
+        snapshot_source_urls: [ZIP('Registrants')],
+        snapshot_retrieved_at: '2026-10-25T00:00:04.100Z',
+        snapshot_last_modified: 'Sat, 24 Oct 2026 12:00:00 GMT',
+      });
+      expect(result.notices.join(' ')).not.toContain('Registrant status is unknown');
+    },
+  );
+  it('reads a warm registrant snapshot without a request', async () => {
+    const { service, calls } = detailBoundary('short_forms', '7108', () =>
+      snapshotResponse('registrants', firms),
+    );
+    const warmed = await settle(service.search({ status: 'all' }, signal(), deadline()));
+    const result = await settle(
+      service.detail({ detail: 'short_forms', registration_number: '7108' }, signal(), deadline()),
+    );
+    expect(result.records[0]).toMatchObject({
+      registrant_status: 'terminated',
+      listing_url: TERMINATED,
+    });
+    expect(calls.map((call) => call.url.pathname)).toEqual([
+      REGISTRANTS_ZIP,
+      PRIMARY.short_forms('7108'),
+    ]);
+    expect(result.snapshot_retrieved_at).toBe(warmed.snapshot_retrieved_at);
+  });
+  it.each([
+    ['HTTP 404', () => new Response('missing', { status: 404 }), 1],
+    [
+      'HTTP 429',
+      () =>
+        new Response('Request rate too high', { status: 429, headers: { 'Retry-After': '60' } }),
+      1,
+    ],
+    [
+      'HTTP 503',
+      () => new Response('unavailable', { status: 503, headers: { 'Retry-After': '60' } }),
+      1,
+    ],
+    [
+      'a network error, retried once',
+      () => {
+        throw new TypeError('Synthetic fetch failure');
+      },
+      2,
+    ],
+    ['a malformed archive', () => new Response('not zip bytes'), 1],
+  ] as const)(
+    'keeps the collection with unknown registrant status after %s on the status read',
+    async (_label, failure, attempts) => {
+      // Lowest retry jitter: the one retry starts before the read's 15-second bound.
+      vi.spyOn(Math, 'random').mockReturnValue(0);
+      const { service, calls } = detailBoundary('short_forms', '7108', failure);
+      const result = await settle(
+        service.detail(
+          { detail: 'short_forms', registration_number: '7108' },
+          signal(),
+          deadline(),
+        ),
+      );
+      expect(result.records).toHaveLength(1);
+      expect(result.records[0]).not.toHaveProperty('registrant_status');
+      expect(result.records[0]?.listing_url).toBe(ACTIVE);
+      expect(result.notices).toContain(unknown(1, 1, UNREAD));
+      expect(result.source_urls).toEqual([`https://efile.fara.gov${PRIMARY.short_forms('7108')}`]);
+      expect(result).not.toHaveProperty('snapshot_source_urls');
+      expect(result).not.toHaveProperty('snapshot_retrieved_at');
+      expect(calls.map((call) => call.url.pathname)).toEqual([
+        PRIMARY.short_forms('7108'),
+        ...Array<string>(attempts).fill(REGISTRANTS_ZIP),
+      ]);
+    },
+  );
+  it.each([
+    ['absent from the snapshot', registrant('9999', 'Other firm'), ABSENT],
+    [
+      'with disagreeing snapshot rows',
+      registrant('7108', 'Firm A', '05/11/2022') + registrant('7108', 'Firm A'),
+      CONFLICTING,
+    ],
+  ])('treats a registration %s as unknown registrant status', async (_label, rows, why) => {
+    const { service } = detailBoundary('short_forms', '7108', () =>
+      snapshotResponse('registrants', rows),
+    );
+    const result = await settle(
+      service.detail({ detail: 'short_forms', registration_number: '7108' }, signal(), deadline()),
+    );
+    expect(result.records[0]).not.toHaveProperty('registrant_status');
+    expect(result.records[0]?.listing_url).toBe(ACTIVE);
+    expect(result.notices).toContain(unknown(1, 1, why));
+    expect(result.snapshot_source_urls).toEqual([ZIP('Registrants')]);
+  });
+  it('joins duplicate snapshot rows that agree on status', async () => {
+    const { service } = detailBoundary('foreign_principals', '5769', () =>
+      snapshotResponse(
+        'registrants',
+        registrant('5769', 'Firm', '08/01/2008') + registrant('5769', 'Firm', '09/19/2006'),
+      ),
+    );
+    const result = await settle(
+      service.detail({ registration_number: '5769' }, signal(), deadline()),
+    );
+    expect(result.records[0]).toMatchObject({
+      registrant_status: 'terminated',
+      listing_url: TERMINATED,
+    });
+  });
+  it.each([
+    ['a full 45-second call deadline', TOOL_DEADLINE_MS, 15_000],
+    ['a call deadline 10 seconds out', 10_000, 9_000],
+  ] as const)(
+    'ends a stalled status read at its own bound under %s, before the call deadline',
+    async (_label, deadlineMs, boundMs) => {
+      let exchange: AbortSignal | undefined;
+      const { service, calls } = detailBoundary('short_forms', '7108', (init) => {
+        exchange = init?.signal ?? undefined;
+        return stalledBody(init);
+      });
+      const startedAt = Date.now();
+      let settled = false;
+      const pending = service
+        .detail(
+          { detail: 'short_forms', registration_number: '7108' },
+          signal(),
+          startedAt + deadlineMs,
+        )
+        .finally(() => {
+          settled = true;
+        });
+      await vi.advanceTimersByTimeAsync(boundMs - 1);
+      expect(calls.map((call) => call.url.pathname)).toEqual([
+        PRIMARY.short_forms('7108'),
+        REGISTRANTS_ZIP,
+      ]);
+      expect(exchange?.aborted).toBe(false);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await turns(() => settled);
+      expect(settled).toBe(true);
+      expect(Date.now() - startedAt).toBe(boundMs);
+      // The bound left the read's only waiter, so the shared load itself was aborted, not left running.
+      expect(exchange?.aborted).toBe(true);
+      const result = await pending;
+      expect(result.records[0]).not.toHaveProperty('registrant_status');
+      expect(result.records[0]?.listing_url).toBe(ACTIVE);
+      expect(result.notices).toContain(unknown(1, 1, UNREAD));
+    },
+  );
+  it.each([
+    ['cold', false],
+    ['warm', true],
+  ] as const)(
+    'sends no status read once the collection leaves no time before the reserve (%s snapshot)',
+    async (_label, warm) => {
+      // The collection answers 5 s after it starts, past the pacer gap, so a read would be seated at once.
+      const { service, calls } = boundary((url) =>
+        url.pathname.startsWith('/bulk/')
+          ? snapshotResponse('registrants', firms)
+          : new Promise<Response>((resolve) =>
+              setTimeout(
+                () => resolve(Response.json({ ROWSET: { ROW: liveRow('short_forms', '7108') } })),
+                5_000,
+              ),
+            ),
+      );
+      if (warm) {
+        await settle(service.search({ status: 'all' }, signal(), deadline()));
+        await vi.advanceTimersByTimeAsync(10_000);
+      }
+      const before = calls.length;
+      const startedAt = Date.now();
+      // The collection lands at 5 s; the reserve takes the last second of a 6-second deadline.
+      const result = await settle(
+        service.detail(
+          { detail: 'short_forms', registration_number: '7108' },
+          signal(),
+          startedAt + 6_000,
+        ),
+      );
+      expect(calls.slice(before).map((call) => call.url.pathname)).toEqual([
+        PRIMARY.short_forms('7108'),
+      ]);
+      expect(result.records).toHaveLength(1);
+      if (warm) {
+        expect(result.records[0]).toMatchObject({
+          registrant_status: 'terminated',
+          listing_url: TERMINATED,
+        });
+        expect(result.snapshot_source_urls).toEqual([ZIP('Registrants')]);
+      } else {
+        expect(result.records[0]).not.toHaveProperty('registrant_status');
+        expect(result.records[0]?.listing_url).toBe(ACTIVE);
+        expect(result.notices).toContain(unknown(1, 1, UNREAD));
+        expect(result).not.toHaveProperty('snapshot_source_urls');
+      }
+    },
+  );
+  it('degrades only the waiter whose bound fires, leaving the shared load to a concurrent search', async () => {
+    let release!: (response: Response) => void;
+    let exchange: AbortSignal | undefined;
+    const { service, calls } = detailBoundary('short_forms', '7108', (init) => {
+      exchange = init?.signal ?? undefined;
+      return new Promise((resolve) => {
+        release = resolve;
+      });
+    });
+    let settled = false;
+    const detail = service
+      .detail({ detail: 'short_forms', registration_number: '7108' }, signal(), deadline())
+      .finally(() => {
+        settled = true;
+      });
+    await vi.advanceTimersByTimeAsync(1000);
+    const search = service.search({ status: 'all' }, signal(), deadline());
+    await vi.advanceTimersByTimeAsync(14_000);
+    await turns(() => settled);
+    const degraded = await detail;
+    expect(degraded.notices).toContain(unknown(1, 1, UNREAD));
+    expect(exchange?.aborted).toBe(false);
+    release(snapshotResponse('registrants', firms));
+    expect((await settle(search)).records).toHaveLength(4);
+    expect(calls.map((call) => call.url.pathname)).toEqual([
+      PRIMARY.short_forms('7108'),
+      REGISTRANTS_ZIP,
+    ]);
+  });
+  it.each([
+    ['cancellation', new DOMException('Synthetic cancelled', 'AbortError')],
+    ['its call deadline', new DOMException('Synthetic call deadline', 'TimeoutError')],
+  ])(
+    'fails, never degrades, when the caller signal aborts with %s during the status read',
+    async (_label, reason) => {
+      const controller = new AbortController();
+      let exchange: AbortSignal | undefined;
+      const { service, calls } = detailBoundary('short_forms', '7108', (init) => {
+        exchange = init?.signal ?? undefined;
+        controller.abort(reason);
+        return new Promise((_resolve, reject) =>
+          exchange?.addEventListener('abort', () => reject(exchange?.reason), { once: true }),
+        );
+      });
+      await expect(
+        settle(
+          service.detail(
+            { detail: 'short_forms', registration_number: '7108' },
+            controller.signal,
+            deadline(),
+          ),
+        ),
+      ).rejects.toBe(reason);
+      expect(exchange?.aborted).toBe(true);
+      expect(calls).toHaveLength(2);
+    },
+  );
+  it('fails on a programmer error from the status read instead of degrading', async () => {
+    const error = new Error('Synthetic snapshot programmer failure');
+    const { service } = detailBoundary('short_forms', '7108', () => {
+      throw error;
+    });
+    await expect(
+      settle(
+        service.detail(
+          { detail: 'short_forms', registration_number: '7108' },
+          signal(),
+          deadline(),
+        ),
+      ),
+    ).rejects.toBe(error);
+  });
+  it.each([
+    ['foreign_principals', 'foreign-principal'],
+    ['short_forms', 'short-form'],
+  ] as const)(
+    'points an empty active %s collection to status all, naming a terminated registration',
+    async (detail, noun) => {
+      const { service, calls } = boundary((url) =>
+        url.pathname.startsWith('/bulk/')
+          ? snapshotResponse('registrants', firms)
+          : Response.json({ ROWSET: '' }),
+      );
+      const terminated = await settle(
+        service.detail({ detail, registration_number: '5926' }, signal(), deadline()),
+      );
+      expect(terminated.records).toEqual([]);
+      expect(terminated.notices).toEqual([
+        'An empty FARA detail collection does not establish that the registration never existed.',
+        `Registration 5926 has no active ${noun} records; status all also returns terminated ones. The registration is terminated in the daily registrant snapshot.`,
+      ]);
+      const active = await settle(
+        service.detail({ detail, registration_number: '7795' }, signal(), deadline()),
+      );
+      expect(active.notices).toEqual([
+        'An empty FARA detail collection does not establish that the registration never existed.',
+        `Registration 7795 has no active ${noun} records; status all also returns terminated ones.`,
+      ]);
+      expect(calls.map((call) => call.url.pathname)).toEqual([
+        PRIMARY[detail]('5926'),
+        REGISTRANTS_ZIP,
+        PRIMARY[detail]('7795'),
+      ]);
+    },
+  );
+  it.each([
+    ['an unread snapshot', () => new Response('missing', { status: 404 }), UNREAD],
+    [
+      'a registration absent from the snapshot',
+      () => snapshotResponse('registrants', registrant('1', 'Other firm')),
+      'it is absent from the daily registrant snapshot',
+    ],
+    [
+      'disagreeing snapshot rows',
+      () =>
+        snapshotResponse(
+          'registrants',
+          registrant('5926', 'Firm C', '12/31/2017') + registrant('5926', 'Firm C'),
+        ),
+      'its rows in the daily registrant snapshot disagree on status',
+    ],
+  ] as const)(
+    'joins the unknown registrant status into the empty active note after %s',
+    async (_label, snapshot, why) => {
+      const { service } = boundary((url) =>
+        url.pathname.startsWith('/bulk/') ? snapshot() : Response.json({ ROWSET: '' }),
+      );
+      const result = await settle(
+        service.detail({ registration_number: '5926' }, signal(), deadline()),
+      );
+      expect(result.notices).toEqual([
+        'An empty FARA detail collection does not establish that the registration never existed.',
+        `Registration 5926 has no active foreign-principal records; status all also returns terminated ones. Its registrant status is unknown: ${why}.`,
+      ]);
+    },
+  );
+  it.each([
+    ['foreign_principals', 'terminated'],
+    ['short_forms', 'all'],
+    ['documents', undefined],
+  ] as const)(
+    'spends no status read on an empty %s collection under status %s',
+    async (detail, status) => {
+      const { service, calls } = boundary(() => Response.json({ ROWSET: '' }));
+      const result = await settle(
+        service.detail(
+          { detail, registration_number: '5926', ...(status && { status }) },
+          signal(),
+          deadline(),
+        ),
+      );
+      expect(result.notices).toEqual([
+        'An empty FARA detail collection does not establish that the registration never existed.',
+      ]);
+      expect(calls.every((call) => call.url.pathname.startsWith('/api/'))).toBe(true);
+      expect(result).not.toHaveProperty('snapshot_source_urls');
+    },
+  );
 });
 
 describe('transport and shared snapshot lifetime', () => {
@@ -883,7 +1503,7 @@ describe('transport and shared snapshot lifetime', () => {
           headers: { Location: 'https://outside.example/snapshot.zip' },
         }),
     );
-    await expect(settle(service.search({}, signal()))).rejects.toMatchObject({
+    await expect(settle(service.search({}, signal(), deadline()))).rejects.toMatchObject({
       data: { reason: 'source_schema_changed', retryable: false },
     });
     expect(calls).toHaveLength(1);
@@ -895,7 +1515,7 @@ describe('transport and shared snapshot lifetime', () => {
         () => new Response('Request rate too high', { status, headers: { 'Retry-After': '1' } }),
       );
       await expect(
-        settle(service.detail({ registration_number: '1' }, signal())),
+        settle(service.detail({ registration_number: '1' }, signal(), deadline())),
       ).rejects.toMatchObject({
         data: { reason: status === 429 ? 'source_rate_limited' : 'upstream_unavailable' },
       });
@@ -908,7 +1528,7 @@ describe('transport and shared snapshot lifetime', () => {
       return new Response('<html>unavailable</html>');
     });
     await expect(
-      settle(service.detail({ registration_number: '1' }, signal())),
+      settle(service.detail({ registration_number: '1' }, signal(), deadline())),
     ).rejects.toMatchObject({ code: JsonRpcErrorCode.ServiceUnavailable });
     expect(calls).toHaveLength(2);
   });
@@ -917,9 +1537,9 @@ describe('transport and shared snapshot lifetime', () => {
     const { service, calls } = boundary(() => {
       throw error;
     });
-    await expect(settle(service.detail({ registration_number: '1' }, signal()))).rejects.toBe(
-      error,
-    );
+    await expect(
+      settle(service.detail({ registration_number: '1' }, signal(), deadline())),
+    ).rejects.toBe(error);
     expect(calls).toHaveLength(1);
   });
   it('also preserves programmer exceptions on the bulk-snapshot path', async () => {
@@ -927,7 +1547,7 @@ describe('transport and shared snapshot lifetime', () => {
     const { service, calls } = boundary(() => {
       throw error;
     });
-    await expect(settle(service.search({}, signal()))).rejects.toBe(error);
+    await expect(settle(service.search({}, signal(), deadline()))).rejects.toBe(error);
     expect(calls).toHaveLength(1);
   });
   it('retries a failed body read together with its request', async () => {
@@ -943,22 +1563,33 @@ describe('transport and shared snapshot lifetime', () => {
         }),
       );
     });
-    expect((await settle(service.detail({ registration_number: '1' }, signal()))).records).toEqual(
-      [],
-    );
-    expect(calls).toHaveLength(2);
+    expect(
+      (await settle(service.detail({ registration_number: '1' }, signal(), deadline()))).records,
+    ).toEqual([]);
+    // An empty active principal collection then reads registrant status for its note.
+    expect(calls.map((call) => call.url.pathname)).toEqual([
+      '/api/v1/ForeignPrincipals/json/Active/1',
+      '/api/v1/ForeignPrincipals/json/Active/1',
+      REGISTRANTS_ZIP,
+    ]);
   });
   it('shares paced starts across instances and detail collections', async () => {
     const first = boundary(() => Response.json({ ROWSET: '' }));
     const second = new module.FaraService(first.fetcher);
     await settle(
       Promise.all([
-        first.service.detail({ registration_number: '1' }, signal()),
-        second.detail({ registration_number: '2', detail: 'documents' }, signal()),
-        first.service.detail({ registration_number: '3', detail: 'short_forms' }, signal()),
+        first.service.detail({ registration_number: '1' }, signal(), deadline()),
+        second.detail({ registration_number: '2', detail: 'documents' }, signal(), deadline()),
+        first.service.detail(
+          { registration_number: '3', detail: 'short_forms' },
+          signal(),
+          deadline(),
+        ),
       ]),
     );
-    expect(first.calls.map((call) => call.at - first.calls[0]!.at)).toEqual([0, 4100, 8200]);
+    // Both empty active collections join one registrant status read, paced behind the three collections.
+    expect(first.calls.map((call) => call.at - first.calls[0]!.at)).toEqual([0, 4100, 8200, 12300]);
+    expect(first.calls.at(-1)?.url.pathname).toBe(REGISTRANTS_ZIP);
   });
   it('does not extend a short total deadline to satisfy Retry-After', async () => {
     const { service, calls } = boundary(
@@ -978,7 +1609,7 @@ describe('transport and shared snapshot lifetime', () => {
           ? new Response('not zip bytes')
           : xmlResponse('OtherDataset', '<REGISTRANTS/>'),
       );
-      await expect(settle(service.search({}, signal()))).rejects.toMatchObject({
+      await expect(settle(service.search({}, signal(), deadline()))).rejects.toMatchObject({
         data: { reason: 'source_schema_changed' },
       });
       expect(calls).toHaveLength(1);
@@ -986,7 +1617,7 @@ describe('transport and shared snapshot lifetime', () => {
   );
   it('returns snapshot_unavailable instead of empty success when download fails', async () => {
     const { service, calls } = boundary(() => new Response('missing', { status: 404 }));
-    await expect(settle(service.search({}, signal()))).rejects.toMatchObject({
+    await expect(settle(service.search({}, signal(), deadline()))).rejects.toMatchObject({
       data: { reason: 'snapshot_unavailable' },
     });
     expect(calls).toHaveLength(1);
@@ -997,12 +1628,16 @@ describe('transport and shared snapshot lifetime', () => {
       snapshotResponse('registrants', registrant('1', `Revision ${revision}`)),
     );
     const second = new module.FaraService(first.fetcher);
-    const initial = await settle(first.service.search({}, signal()));
+    const initial = await settle(first.service.search({}, signal(), deadline()));
     revision = 2;
     vi.setSystemTime(Date.parse(initial.snapshot_retrieved_at ?? '') + 86_400_000 - 1);
-    expect((await settle(second.search({}, signal()))).records[0]?.name).toBe('Revision 1');
+    expect((await settle(second.search({}, signal(), deadline()))).records[0]?.name).toBe(
+      'Revision 1',
+    );
     vi.setSystemTime(Date.parse(initial.snapshot_retrieved_at ?? '') + 86_400_000);
-    expect((await settle(second.search({}, signal()))).records[0]?.name).toBe('Revision 2');
+    expect((await settle(second.search({}, signal(), deadline()))).records[0]?.name).toBe(
+      'Revision 2',
+    );
     expect(first.calls).toHaveLength(2);
   });
   it('single-flights a snapshot while allowing one waiter to cancel independently', async () => {
@@ -1015,8 +1650,8 @@ describe('transport and shared snapshot lifetime', () => {
       });
     });
     const controller = new AbortController();
-    const cancelled = service.search({}, controller.signal).catch((error) => error);
-    const retained = service.search({}, signal());
+    const cancelled = service.search({}, controller.signal, deadline()).catch((error) => error);
+    const retained = service.search({}, signal(), deadline());
     await vi.advanceTimersByTimeAsync(0);
     controller.abort(new DOMException('Synthetic cancelled', 'AbortError'));
     expect(await cancelled).toBe(controller.signal.reason);
@@ -1036,7 +1671,7 @@ describe('transport and shared snapshot lifetime', () => {
       );
     });
     const controller = new AbortController();
-    const pending = service.search({}, controller.signal).catch((error) => error);
+    const pending = service.search({}, controller.signal, deadline()).catch((error) => error);
     await vi.advanceTimersByTimeAsync(0);
     controller.abort(new DOMException('Synthetic cancelled', 'AbortError'));
     // No fake time passes, so only the cancellation, never an exchange or call deadline, can abort it.
@@ -1045,7 +1680,9 @@ describe('transport and shared snapshot lifetime', () => {
     expect(await settle(pending)).toBe(controller.signal.reason);
     expect(calls).toHaveLength(1);
     hold = false;
-    expect((await settle(service.search({}, signal()))).records).toMatchObject([{ name: 'Fresh' }]);
+    expect((await settle(service.search({}, signal(), deadline()))).records).toMatchObject([
+      { name: 'Fresh' },
+    ]);
     expect(calls).toHaveLength(2);
   });
   it('caches the short-form snapshot for 24 hours and single-flights concurrent searches', async () => {
@@ -1056,7 +1693,8 @@ describe('transport and shared snapshot lifetime', () => {
         : snapshotResponse('registrants', registrant('1', 'Firm')),
     );
     const downloads = () => calls.filter((call) => archive(call.url) === 'short_forms').length;
-    const search = () => service.search({ entity: 'short_forms', status: 'all' }, signal());
+    const search = () =>
+      service.search({ entity: 'short_forms', status: 'all' }, signal(), deadline());
     const [first, concurrent] = await settle(Promise.all([search(), search()]));
     expect(concurrent).toEqual(first);
     expect(calls).toHaveLength(2);
@@ -1095,11 +1733,12 @@ describe('transport and shared snapshot lifetime', () => {
           : snapshotResponse('short_forms', shortForm('1', { first: 'Recovered' })),
     );
     await expect(
-      settle(service.search({ entity: 'short_forms', status: 'all' }, signal())),
+      settle(service.search({ entity: 'short_forms', status: 'all' }, signal(), deadline())),
     ).rejects.toMatchObject({ data: { reason } });
     failing = false;
     expect(
-      (await settle(service.search({ entity: 'short_forms', status: 'all' }, signal()))).records,
+      (await settle(service.search({ entity: 'short_forms', status: 'all' }, signal(), deadline())))
+        .records,
     ).toMatchObject([{ name: 'Recovered' }]);
     expect(calls.map((call) => archive(call.url))).toEqual([
       'short_forms',
@@ -1120,7 +1759,7 @@ describe('transport and shared snapshot lifetime', () => {
     });
     const controller = new AbortController();
     const pending = service
-      .search({ entity: 'short_forms' }, controller.signal)
+      .search({ entity: 'short_forms' }, controller.signal, deadline())
       .catch((error) => error);
     await vi.advanceTimersByTimeAsync(0);
     controller.abort(new DOMException('Synthetic cancelled', 'AbortError'));
@@ -1130,7 +1769,8 @@ describe('transport and shared snapshot lifetime', () => {
     expect(await settle(pending)).toBe(controller.signal.reason);
     hold = false;
     expect(
-      (await settle(service.search({ entity: 'short_forms', status: 'all' }, signal()))).records,
+      (await settle(service.search({ entity: 'short_forms', status: 'all' }, signal(), deadline())))
+        .records,
     ).toMatchObject([{ name: 'Fresh' }]);
     expect(calls.map((call) => archive(call.url))).toEqual([
       'short_forms',
@@ -1149,9 +1789,9 @@ describe('transport and shared snapshot lifetime', () => {
     const controller = new AbortController();
     controller.abort(new DOMException('Synthetic cancelled', 'AbortError'));
     const { service, calls } = boundary(() => Response.json({ ROWSET: '' }));
-    await expect(service.detail({ registration_number: '1' }, controller.signal)).rejects.toBe(
-      controller.signal.reason,
-    );
+    await expect(
+      service.detail({ registration_number: '1' }, controller.signal, deadline()),
+    ).rejects.toBe(controller.signal.reason);
     expect(calls).toEqual([]);
   });
 });
@@ -1193,9 +1833,11 @@ describe('name scan cost over a cached snapshot', () => {
             .map((id) => shortForm(id, { first: `Person${id}`, last: 'Synthetica' }))
             .join(''),
         });
-        await settle(service.search({ entity, status: 'all' }, signal()));
+        await settle(service.search({ entity, status: 'all' }, signal(), deadline()));
         const measure = (text: string) =>
-          least(5, () => service.search({ entity, status: 'all', name_contains: text }, signal()));
+          least(5, () =>
+            service.search({ entity, status: 'all', name_contains: text }, signal(), deadline()),
+          );
         const small = make(BASE_CHARS);
         for (let size = BASE_CHARS * 2; size <= maxChars; size *= 2) {
           const large = make(size);
