@@ -3,12 +3,7 @@ import { z } from '@cyanheads/mcp-ts-core';
 
 /** JSON values preserve unknown source fields without accepting undefined or nonfinite numbers. */
 export type JsonValue =
-  | string
-  | number
-  | boolean
-  | null
-  | JsonValue[]
-  | { [key: string]: JsonValue };
+  string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 /** Reject prototype keys before Zod can silently discard them from JSON objects. */
 export const JsonValueSchema: z.ZodType<JsonValue> = z.lazy(() =>
   z.preprocess(

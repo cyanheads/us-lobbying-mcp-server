@@ -1,6 +1,6 @@
 # us-lobbying-mcp-server - Directory Structure
 
-Generated on: 2026-11-28 16:10:56
+Generated on: 2026-12-13 20:33:13
 
 ```text
 us-lobbying-mcp-server/
@@ -254,6 +254,7 @@ us-lobbying-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
