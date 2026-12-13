@@ -30,6 +30,47 @@ import {
 } from './shared.js';
 
 const NAME = 'uslobbying_search_lobbyists';
+function emptyNotice(mode: 'search' | 'activity', f: Record<string, JsonValue>): string {
+  if (mode === 'search') {
+    const hasName = typeof f.name === 'string';
+    const hasRegistrantName = typeof f.registrant_name === 'string';
+    const hasRegistrantId = typeof f.registrant_id === 'string';
+    if (hasName) {
+      if (hasRegistrantName && hasRegistrantId)
+        return 'No lobbyist identities matched; check the name spelling or search the surname alone, or revise or drop registrant_name or registrant_id.';
+      if (hasRegistrantName)
+        return 'No lobbyist identities matched; check the name spelling or search the surname alone, or revise or drop registrant_name.';
+      if (hasRegistrantId)
+        return 'No lobbyist identities matched; check the name spelling or search the surname alone, or revise or drop registrant_id.';
+      return 'No lobbyist identities matched; check the name spelling or search the surname alone.';
+    }
+    if (hasRegistrantName && hasRegistrantId)
+      return 'No lobbyist identities matched; check the registrant_name spelling or verify registrant_id from filings or client candidates, or search by name.';
+    if (hasRegistrantName)
+      return 'No lobbyist identities matched; check the registrant_name spelling or try a shorter distinctive substring, or search by name.';
+    return 'No lobbyist identities matched; verify registrant_id from filings or client candidates, or search by name or registrant_name.';
+  }
+  const scopeParts = [
+    `lobbyist_id=${String(f.lobbyist_id)}`,
+    `filing_year=${String(f.filing_year)}`,
+  ];
+  const relaxations = ['try another filing_year'];
+  if (typeof f.client_id === 'string') {
+    scopeParts.push(`client_id=${f.client_id}`);
+    relaxations.push('drop client_id');
+  }
+  if (f.covered_positions_only === true) {
+    scopeParts.push('covered_positions_only=true');
+    relaxations.push('omit covered_positions_only');
+  }
+  const advice =
+    relaxations.length === 1
+      ? relaxations[0]
+      : relaxations.length === 2
+        ? `${relaxations[0]} or ${relaxations[1]}`
+        : `${relaxations[0]}, ${relaxations[1]}, or ${relaxations[2]}`;
+  return `No lobbyist activity matched ${scopeParts.join(', ')}; ${advice}.`;
+}
 const Evidence = z
   .object({
     ...ActivityLobbyistSchema.shape,
@@ -143,6 +184,15 @@ export const searchLobbyists = tool(NAME, {
         'Use uslobbying_list_reference topic methodology for source limitations; retry the source tool after the upstream response format is supported.',
       thrownBy: 'service',
     },
+    {
+      reason: 'source_query_blocked',
+      code: JsonRpcErrorCode.Forbidden,
+      retryable: false,
+      when: 'The official LDA gateway rejected the request query string with an HTML Access Denied response.',
+      recovery:
+        'Reword or simplify text filters to avoid substrings blocked by the LDA gateway (such as "admin" or "login") and retry.',
+      thrownBy: 'service',
+    },
   ],
   async handler(input, requestCtx) {
     const ctx = withToolDeadline(requestCtx);
@@ -221,13 +271,7 @@ export const searchLobbyists = tool(NAME, {
           }
         : {}),
       buildResponse: (w, _metadata, stored) => ({
-        ...envelope(
-          w,
-          f,
-          'No lobbyist evidence matched the completed scope; use uslobbying_search_lobbyists mode search to resolve the name, then mode activity with its lobbyist_id and a filing_year.',
-          stored,
-          resolved.delivery_limits,
-        ),
+        ...envelope(w, f, emptyNotice(mode, f), stored, resolved.delivery_limits),
         mode,
         ...(mode === 'search' ? { lobbyists: w.records } : { evidence: w.records }),
       }),

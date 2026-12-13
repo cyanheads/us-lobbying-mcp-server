@@ -457,7 +457,11 @@ describe('LDA runtime contracts', () => {
     const contributions = success(
       await invoke(getContributions, { filing_year: 2024, amount_min: ' ', amount_max: ' 0.01 ' }),
     );
-    expect(contributions.effective_filters).toEqual({ filing_year: 2024, amount_max: '0.01' });
+    expect(contributions.effective_filters).toEqual({
+      filing_year: 2024,
+      amount_max: '0.01',
+      matched_items_only: false,
+    });
   });
   it('names candidate record IDs and preserves differing and identical secondary IDs', async () => {
     respond = () =>
@@ -1251,4 +1255,427 @@ describe('year ceiling across the UTC new year', () => {
       if (rows.length) expect(after.evidence).toMatchObject([{ filing_year: 2027 }]);
     },
   );
+});
+
+describe('issue #31: search_lobbyists mode- and filter-aware empty notices', () => {
+  it.each([
+    {
+      label: 'search by name only',
+      input: { name: 'Aquilla Powel' },
+      mustContain: ['No ', 'spelling', 'surname'],
+      mustNotContain: ['mode search', 'evidence', 'registrant_name', 'registrant_id'],
+    },
+    {
+      label: 'search by name and registrant_name',
+      input: { name: 'Aquilla Powel', registrant_name: 'Example Firm' },
+      mustContain: ['No ', 'spelling', 'surname', 'registrant_name'],
+      mustNotContain: ['mode search', 'evidence', 'registrant_id'],
+    },
+    {
+      label: 'search by name and registrant_id',
+      input: { name: 'Aquilla Powel', registrant_id: '999' },
+      mustContain: ['No ', 'spelling', 'surname', 'registrant_id'],
+      mustNotContain: ['mode search', 'evidence', 'registrant_name'],
+    },
+    {
+      label: 'search by registrant_name only',
+      input: { registrant_name: 'NoSuchFirm' },
+      mustContain: ['No ', 'registrant_name', 'name'],
+      mustNotContain: ['mode search', 'evidence', 'surname', 'registrant_id'],
+    },
+    {
+      label: 'search by registrant_id only',
+      input: { registrant_id: '999999999' },
+      mustContain: ['No ', 'registrant_id', 'name', 'registrant_name'],
+      mustNotContain: ['mode search', 'evidence', 'surname'],
+    },
+    {
+      label: 'search by registrant_name and registrant_id without name',
+      input: { registrant_name: 'NoSuchFirm', registrant_id: '999999999' },
+      mustContain: ['No ', 'registrant_name', 'registrant_id', 'name'],
+      mustNotContain: ['mode search', 'evidence', 'surname'],
+    },
+    {
+      label: 'activity base scope',
+      input: { mode: 'activity', lobbyist_id: '7', filing_year: 2024 },
+      mustContain: ['No ', 'lobbyist_id', '7', 'filing_year', '2024'],
+      mustNotContain: ['client_id', 'covered_positions_only', 'resolve', 'mode search'],
+    },
+    {
+      label: 'activity with covered_positions_only false',
+      input: {
+        mode: 'activity',
+        lobbyist_id: '7',
+        filing_year: 2024,
+        covered_positions_only: false,
+      },
+      mustContain: ['No ', 'lobbyist_id', '7', 'filing_year', '2024'],
+      mustNotContain: ['client_id', 'covered_positions_only', 'resolve', 'mode search'],
+    },
+    {
+      label: 'activity with client_id',
+      input: { mode: 'activity', lobbyist_id: '7', filing_year: 2024, client_id: '2' },
+      mustContain: ['No ', 'lobbyist_id', '7', 'filing_year', '2024', 'client_id', '2'],
+      mustNotContain: ['covered_positions_only', 'resolve', 'mode search'],
+    },
+    {
+      label: 'activity with covered_positions_only true',
+      input: {
+        mode: 'activity',
+        lobbyist_id: '7',
+        filing_year: 2024,
+        covered_positions_only: true,
+      },
+      mustContain: ['No ', 'lobbyist_id', '7', 'filing_year', '2024', 'covered_positions_only'],
+      mustNotContain: ['client_id', 'resolve', 'mode search'],
+    },
+    {
+      label: 'activity with client_id and covered_positions_only true',
+      input: {
+        mode: 'activity',
+        lobbyist_id: '7',
+        filing_year: 2024,
+        client_id: '2',
+        covered_positions_only: true,
+      },
+      mustContain: [
+        'No ',
+        'lobbyist_id',
+        '7',
+        'filing_year',
+        '2024',
+        'client_id',
+        '2',
+        'covered_positions_only',
+      ],
+      mustNotContain: ['resolve', 'mode search'],
+    },
+  ])(
+    'tailors the empty-result notice for $label on both surfaces',
+    async ({ input, mustContain, mustNotContain }) => {
+      const output = success(await invoke(searchLobbyists, input));
+      const notices = z.array(z.string()).parse(output.notices);
+      const emptyNotice = notices.find((entry) => entry.startsWith('No '));
+      expect(emptyNotice).toBeTypeOf('string');
+      for (const token of mustContain) expect(emptyNotice).toContain(token);
+      for (const forbidden of mustNotContain) expect(emptyNotice).not.toContain(forbidden);
+    },
+  );
+});
+
+describe('issue #32: get_contributions matched_items_only and contribution_item_count', () => {
+  // Captured live shape from LDA /contributions/?filing_year=2025&contribution_honoree=Ted+Cruz (NASDAQ, INC. 28 items, index 23 matched; DIRECT CHASSISLINK, INC. 1 item, index 0 matched).
+  const nasdaqItems = [
+    ...Array.from({ length: 23 }, (_, index) => ({
+      contribution_type: 'feca',
+      contributor_name: 'NASDAQ, INC. PAC',
+      payee_name: `OTHER COMMITTEE ${index + 1}`,
+      honoree_name: `Rep. Other ${index + 1}`,
+      amount: '1000.00',
+      date: '2025-01-07',
+    })),
+    {
+      contribution_type: 'feca',
+      contributor_name: 'NASDAQ, INC. PAC',
+      payee_name: 'TED CRUZ VICTORY FUND',
+      honoree_name: 'Sen. Ted Cruz',
+      amount: '2500.00',
+      date: '2025-06-16',
+    },
+    ...Array.from({ length: 4 }, (_, index) => ({
+      contribution_type: 'feca',
+      contributor_name: 'NASDAQ, INC. PAC',
+      payee_name: `LATER COMMITTEE ${index + 1}`,
+      honoree_name: `Sen. Later ${index + 1}`,
+      amount: '1500.00',
+      date: '2025-06-26',
+    })),
+  ];
+  const nasdaqReport = {
+    ...filing(1),
+    filing_uuid: '7941627a-9327-4a25-bb77-557a38767860',
+    filing_type: 'MM',
+    filing_year: 2025,
+    filing_period: 'mid_year',
+    dt_posted: '2025-07-01T10:51:23-04:00',
+    filer_type: 'organization',
+    registrant: { id: 27115, name: 'NASDAQ, INC.' },
+    lobbyist: null,
+    no_contributions: false,
+    comments: 'Captured report comment',
+    pacs: ['Nasdaq, Inc. PAC'],
+    contribution_items: nasdaqItems,
+  };
+  const chassisReport = {
+    ...filing(2),
+    filing_uuid: '36292aac-810d-4465-a2aa-b259be7c0715',
+    filing_type: 'MM',
+    filing_year: 2025,
+    filing_period: 'mid_year',
+    dt_posted: '2025-07-03T15:16:21-04:00',
+    filer_type: 'lobbyist',
+    registrant: { id: 401105760, name: 'DIRECT CHASSISLINK, INC.' },
+    lobbyist: { id: 115148, first_name: 'EDWARD', last_name: "O'MALLEY" },
+    no_contributions: false,
+    comments: null,
+    pacs: [],
+    contribution_items: [
+      {
+        contribution_type: 'feca',
+        contributor_name: 'SELF',
+        payee_name: "EDWARD M O'MALLEY",
+        honoree_name: 'Ted Cruz Victory Fund',
+        amount: '2500.00',
+        date: '2025-05-23',
+      },
+    ],
+  };
+
+  it('trims contribution_items when matched_items_only is true while keeping original indexes, full count, and headers', async () => {
+    respond = () => Response.json(page([nasdaqReport, chassisReport]));
+    const full = success(
+      await invoke(getContributions, { filing_year: 2025, honoree: 'Ted Cruz', page_size: 2 }),
+    );
+    expect(full.effective_filters).toEqual({
+      filing_year: 2025,
+      honoree: 'Ted Cruz',
+      page_size: 2,
+      matched_items_only: false,
+    });
+    expect(full.item_count_in_batch).toBe(29);
+    expect(full.reports).toMatchObject([
+      {
+        filing_uuid: nasdaqReport.filing_uuid,
+        contribution_item_count: 28,
+        matched_item_indexes: [23],
+      },
+      {
+        filing_uuid: chassisReport.filing_uuid,
+        contribution_item_count: 1,
+        matched_item_indexes: [0],
+      },
+    ]);
+    expect(
+      z.array(z.object({ contribution_items: z.array(z.unknown()) })).parse(full.reports)[0]
+        ?.contribution_items,
+    ).toHaveLength(28);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.searchParams.has('matched_items_only')).toBe(false);
+
+    calls.length = 0;
+    const trimmed = success(
+      await invoke(getContributions, {
+        filing_year: 2025,
+        honoree: 'Ted Cruz',
+        page_size: 2,
+        matched_items_only: true,
+      }),
+    );
+    expect(trimmed.effective_filters).toEqual({
+      filing_year: 2025,
+      honoree: 'Ted Cruz',
+      page_size: 2,
+      matched_items_only: true,
+    });
+    expect(trimmed.report_count_in_batch).toBe(2);
+    expect(trimmed.item_count_in_batch).toBe(2);
+    expect(trimmed.reports).toMatchObject([
+      {
+        filing_uuid: nasdaqReport.filing_uuid,
+        registrant: { id: '27115', name: 'NASDAQ, INC.' },
+        pacs: ['Nasdaq, Inc. PAC'],
+        no_contributions: false,
+        comments: 'Captured report comment',
+        contribution_item_count: 28,
+        matched_item_indexes: [23],
+        contribution_items: [nasdaqItems[23]],
+      },
+      {
+        filing_uuid: chassisReport.filing_uuid,
+        contribution_item_count: 1,
+        matched_item_indexes: [0],
+        contribution_items: chassisReport.contribution_items,
+      },
+    ]);
+    // 0 extra upstream requests vs default mode, and flag never goes upstream.
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.searchParams.has('matched_items_only')).toBe(false);
+  });
+
+  it.each([
+    { label: 'honoree', filter: { honoree: 'Cruz' }, expectedIndexes: [1, 3] },
+    { label: 'payee', filter: { payee: 'VICTORY' }, expectedIndexes: [1, 3] },
+    { label: 'contributor', filter: { contributor: 'ALPHA' }, expectedIndexes: [1, 3] },
+    { label: 'contribution_type', filter: { contribution_type: 'feca' }, expectedIndexes: [1, 3] },
+    { label: 'amount_min', filter: { amount_min: '2000.00' }, expectedIndexes: [1, 3] },
+    { label: 'amount_max', filter: { amount_max: '2500.00' }, expectedIndexes: [0, 1] },
+    {
+      label: 'contribution_date_after',
+      filter: { contribution_date_after: '2025-05-01' },
+      expectedIndexes: [1, 3],
+    },
+    {
+      label: 'contribution_date_before',
+      filter: { contribution_date_before: '2025-05-15' },
+      expectedIndexes: [0, 1, 2],
+    },
+  ])(
+    'trims multiple matched items in original index order for item-level filter $label',
+    async ({ filter, expectedIndexes }) => {
+      const items = [
+        {
+          contribution_type: 'he',
+          contributor_name: 'BETA PAC',
+          payee_name: 'OTHER',
+          honoree_name: 'Sen. Other',
+          amount: '500.00',
+          date: '2025-02-01',
+        },
+        {
+          contribution_type: 'feca',
+          contributor_name: 'ALPHA PAC',
+          payee_name: 'CRUZ VICTORY',
+          honoree_name: 'Sen. Ted Cruz',
+          amount: '2500.00',
+          date: '2025-05-10',
+        },
+        {
+          contribution_type: 'he',
+          contributor_name: 'GAMMA PAC',
+          payee_name: 'UNRELATED',
+          honoree_name: 'Rep. Nobody',
+          amount: null,
+          date: '2025-03-01',
+        },
+        {
+          contribution_type: 'feca',
+          contributor_name: 'ALPHA PAC',
+          payee_name: 'CRUZ VICTORY FUND',
+          honoree_name: 'Sen. Ted Cruz',
+          amount: '5000.00',
+          date: '2025-06-20',
+        },
+      ];
+      respond = () =>
+        Response.json(page([{ ...filing(1), filing_year: 2025, contribution_items: items }]));
+      const output = success(
+        await invoke(getContributions, {
+          filing_year: 2025,
+          matched_items_only: true,
+          ...filter,
+        }),
+      );
+      expect(output.item_count_in_batch).toBe(expectedIndexes.length);
+      expect(output.reports).toMatchObject([
+        {
+          contribution_item_count: 4,
+          matched_item_indexes: expectedIndexes,
+          contribution_items: expectedIndexes.map((idx) => items[idx]),
+        },
+      ]);
+      expect(calls.every((url) => !url.searchParams.has('matched_items_only'))).toBe(true);
+    },
+  );
+
+  it('ignores matched_items_only with a notice when no item-level filter is set, including empty-item reports', async () => {
+    respond = () =>
+      Response.json(
+        page([
+          nasdaqReport,
+          { ...filing(3), filing_year: 2025, no_contributions: true, contribution_items: [] },
+        ]),
+      );
+    const output = success(
+      await invoke(getContributions, { filing_year: 2025, matched_items_only: true }),
+    );
+    expect(output.item_count_in_batch).toBe(28);
+    expect(output.reports).toMatchObject([
+      { contribution_item_count: 28, contribution_items: nasdaqItems },
+      { contribution_item_count: 0, contribution_items: [] },
+    ]);
+    expect(output.notices).toEqual(
+      expect.arrayContaining([expect.stringContaining('matched_items_only')]),
+    );
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.searchParams.has('matched_items_only')).toBe(false);
+  });
+
+  it('rejects invalid matched_items_only values before transport', async () => {
+    for (const invalidValue of ['invalid', 123]) {
+      const output = await invoke(getContributions, {
+        filing_year: 2025,
+        matched_items_only: invalidValue,
+      });
+      expect(output.result.isError).toBe(true);
+      expect(output.data).toMatchObject({ error: { code: -32602 } });
+    }
+    expect(calls).toEqual([]);
+  });
+});
+
+describe('issue #34: LDA gateway 403 HTML Access Denied across text-filtering tools', () => {
+  const AKAMAI_403_HTML = `<HTML><HEAD>
+<TITLE>Access Denied</TITLE>
+</HEAD><BODY>
+<H1>Access Denied</H1>
+You don't have permission to access "http&#58;&#47;&#47;lda&#46;gov&#47;api&#47;v1&#47;filings&#47;&#63;" on this server.
+</BODY>
+</HTML>`;
+  it.each([
+    {
+      name: 'uslobbying_search_filings',
+      tool: searchFilings,
+      input: {
+        filing_year: 2026,
+        specific_issues: 'transfer administrative jurisdiction land',
+        page_size: 5,
+      },
+      expectedHint: '"admin"',
+    },
+    {
+      name: 'uslobbying_get_client_profile',
+      tool: getClientProfile,
+      input: { client_name: 'Small Business Administration' },
+      expectedHint: '"admin"',
+    },
+    {
+      name: 'uslobbying_search_lobbyists',
+      tool: searchLobbyists,
+      input: { name: 'admin' },
+      expectedHint: '"admin"',
+    },
+    {
+      name: 'uslobbying_get_contributions',
+      tool: getContributions,
+      input: { filing_year: 2025, honoree: 'Login.gov' },
+      expectedHint: '"login"',
+    },
+  ])(
+    '$name declares source_query_blocked and surfaces reason and Recovery on both surfaces without retry',
+    async ({ tool, input, expectedHint }) => {
+      expect(tool.errors?.some((entry) => entry.reason === 'source_query_blocked')).toBe(true);
+      respond = () =>
+        new Response(AKAMAI_403_HTML, { status: 403, headers: { 'content-type': 'text/html' } });
+      const output = await invoke(tool, input);
+      reason(output, 'source_query_blocked');
+      expect(output.data).toMatchObject({
+        error: {
+          code: -32005,
+          data: {
+            reason: 'source_query_blocked',
+            status: 403,
+            retryable: false,
+            recovery: { hint: expect.stringContaining(expectedHint) },
+          },
+        },
+      });
+      expect(output.text).toContain(expectedHint);
+      expect(calls).toHaveLength(1);
+    },
+  );
+  it('does not declare source_query_blocked on uslobbying_get_issue_spending', () => {
+    expect(getIssueSpending.errors?.map((entry) => entry.reason)).not.toContain(
+      'source_query_blocked',
+    );
+  });
 });

@@ -1,5 +1,5 @@
 /** @fileoverview Real LDA transport contracts with a strict network boundary. @module tests/services/lda/lda-service */
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SOURCE_CACHE_TTL_MS } from '../../../src/domain/contracts.js';
 import { formatResult } from '../../../src/domain/format.js';
@@ -254,12 +254,234 @@ describe('validated pagination', () => {
 });
 
 describe('transport failures and shared budget', () => {
+  function expectMcpError(error: unknown): McpError {
+    expect(error).toBeInstanceOf(McpError);
+    if (!(error instanceof McpError)) throw new Error('Expected McpError');
+    return error;
+  }
+  const AKAMAI_403_HTML = `<HTML><HEAD>
+<TITLE>Access Denied</TITLE>
+</HEAD><BODY>
+<H1>Access Denied</H1>
+ 
+You don't have permission to access "http&#58;&#47;&#47;lda&#46;gov&#47;api&#47;v1&#47;filings&#47;&#63;" on this server.<P>
+Reference&#32;&#35;18&#46;4d532217&#46;1797194221&#46;a1e7bd9d
+<P>https&#58;&#47;&#47;errors&#46;edgesuite&#46;net&#47;18&#46;4d532217&#46;1797194221&#46;a1e7bd9d</P>
+</BODY>
+</HTML>`;
   it.each([400, 401, 403, 404])('does not retry HTTP %s', async (status) => {
     const { service, calls } = source(() => new Response('plain failure', { status }));
     await expect(settle(service.listClients({}))).rejects.toMatchObject({
       data: { status, retryable: false },
     });
     expect(calls).toHaveLength(1);
+  });
+  it('characterizes plain-text 403, JSON 403, and JSON 401 with query params without misclassifying as source_query_blocked', async () => {
+    const cases = [
+      {
+        label: 'plain-text 403',
+        response: () => new Response('plain failure', { status: 403 }),
+        code: JsonRpcErrorCode.Forbidden,
+        status: 403,
+      },
+      {
+        label: 'JSON 403',
+        response: () =>
+          Response.json(
+            { detail: '<HTML><TITLE>Access Denied</TITLE></HTML>' },
+            { status: 403, headers: { 'content-type': 'application/json' } },
+          ),
+        code: JsonRpcErrorCode.Forbidden,
+        status: 403,
+      },
+      {
+        label: 'JSON 401',
+        response: () =>
+          Response.json(
+            { detail: 'Invalid token.' },
+            { status: 401, headers: { 'content-type': 'application/json' } },
+          ),
+        code: JsonRpcErrorCode.Unauthorized,
+        status: 401,
+      },
+    ];
+    for (const entry of cases) {
+      const { service, calls } = source(() => entry.response());
+      const error = await settle(
+        service.listClients({ client_name: 'Small Business Administration' }),
+      ).catch((err: unknown) => err);
+      expect(error, entry.label).toMatchObject({
+        code: entry.code,
+        data: { status: entry.status, retryable: false },
+      });
+      expect(expectMcpError(error).data).not.toHaveProperty('reason');
+      expect(calls).toHaveLength(1);
+      service.dispose();
+    }
+  });
+  it.each([
+    {
+      label: 'admin inside word (administrative)',
+      query: { filing_specific_lobbying_issues: 'transfer administrative jurisdiction land' },
+      expectedSubstrings: ['"admin"', 'Administration', 'Food and Drug'],
+    },
+    {
+      label: 'admin uppercase',
+      query: { filing_specific_lobbying_issues: 'ADMIN' },
+      expectedSubstrings: ['"admin"', 'Food and Drug'],
+    },
+    {
+      label: 'admin embedded in badminton',
+      query: { filing_specific_lobbying_issues: 'badminton' },
+      expectedSubstrings: ['"admin"', 'Food and Drug'],
+    },
+    {
+      label: 'login mixed case',
+      query: { filing_specific_lobbying_issues: 'Login.gov integration' },
+      expectedSubstrings: ['"login"'],
+    },
+    {
+      label: 'other blocked query without admin or login',
+      query: { filing_specific_lobbying_issues: 'some other blocked phrase' },
+      expectedSubstrings: ['"admin"', '"login"'],
+    },
+  ])(
+    'classifies Akamai 403 HTML Access Denied for $label as source_query_blocked without retry',
+    async ({ query, expectedSubstrings }) => {
+      const { service, calls } = source(
+        () =>
+          new Response(AKAMAI_403_HTML, {
+            status: 403,
+            headers: { 'content-type': 'text/html' },
+          }),
+      );
+      const error = await settle(service.listFilings({ filing_year: 2026, ...query })).catch(
+        (err: unknown) => err,
+      );
+      const mcpError = expectMcpError(error);
+      expect(mcpError).toMatchObject({
+        code: JsonRpcErrorCode.Forbidden,
+        data: {
+          reason: 'source_query_blocked',
+          status: 403,
+          retryable: false,
+          recovery: { hint: expect.any(String) },
+        },
+      });
+      for (const expected of expectedSubstrings)
+        expect(mcpError.data).toMatchObject({
+          recovery: { hint: expect.stringContaining(expected) },
+        });
+      expect(calls).toHaveLength(1);
+    },
+  );
+  it('does not classify parameterless 403 HTML as source_query_blocked', async () => {
+    const { service, calls } = source(
+      () =>
+        new Response(AKAMAI_403_HTML, {
+          status: 403,
+          headers: { 'content-type': 'text/html' },
+        }),
+    );
+    const error = await settle(service.listClients({})).catch((err: unknown) => err);
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.Forbidden,
+      data: { status: 403, retryable: false },
+    });
+    expect(expectMcpError(error).data).not.toHaveProperty('reason');
+    expect(calls).toHaveLength(1);
+  });
+  it('bounds 403 HTML body reads to 16 KiB and falls back to generic 403 on stalled streams', async () => {
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(new DOMException('Synthetic timeout', 'TimeoutError')), ms);
+      return controller.signal;
+    });
+    try {
+      // Stalled 403 stream falls back after the 2 s body-read bound without stalling the whole exchange.
+      let stalledCancelled = false;
+      const stalled = source(
+        () =>
+          new Response(
+            new ReadableStream({
+              cancel() {
+                stalledCancelled = true;
+              },
+            }),
+            { status: 403, headers: { 'content-type': 'text/html' } },
+          ),
+      );
+      const stalledError = await settle(
+        stalled.service.listFilings({ filing_specific_lobbying_issues: 'admin' }),
+      ).catch((err: unknown) => err);
+      expect(stalledCancelled).toBe(true);
+      expect(stalledError).toMatchObject({
+        code: JsonRpcErrorCode.Forbidden,
+        data: { status: 403, retryable: false },
+      });
+      expect(expectMcpError(stalledError).data).not.toHaveProperty('reason');
+      expect(stalled.calls).toHaveLength(1);
+      stalled.service.dispose();
+
+      // Caller abort while reading a stalled 403 body propagates cancellation instead of a generic 403.
+      const abortController = new AbortController();
+      const abortReason = new DOMException('Caller cancelled during 403 read', 'AbortError');
+      const cancelling = source(
+        () =>
+          new Response(new ReadableStream({}), {
+            status: 403,
+            headers: { 'content-type': 'text/html' },
+          }),
+      );
+      const pendingAbort = cancelling.service
+        .listFilings(
+          { filing_specific_lobbying_issues: 'admin' },
+          { signal: abortController.signal },
+        )
+        .catch((err: unknown) => err);
+      await vi.advanceTimersByTimeAsync(100);
+      abortController.abort(abortReason);
+      await vi.runAllTimersAsync();
+      expect(await pendingAbort).toBe(abortReason);
+      cancelling.service.dispose();
+
+      // Oversized 403 HTML whose title sits past 16 KiB stops reading at the cap and falls back.
+      let chunksPulled = 0;
+      const hugePadding = new Uint8Array(8_192).fill(0x20);
+      const oversized = source(
+        () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              pull(controller) {
+                chunksPulled += 1;
+                if (chunksPulled === 1) {
+                  controller.enqueue(new TextEncoder().encode('<HTML><HEAD>'));
+                } else if (chunksPulled <= 5) {
+                  controller.enqueue(hugePadding);
+                } else {
+                  controller.enqueue(
+                    new TextEncoder().encode('<TITLE>Access Denied</TITLE></HTML>'),
+                  );
+                  controller.close();
+                }
+              },
+            }),
+            { status: 403, headers: { 'content-type': 'text/html' } },
+          ),
+      );
+      const oversizedError = await settle(
+        oversized.service.listFilings({ filing_specific_lobbying_issues: 'admin' }),
+      ).catch((err: unknown) => err);
+      expect(chunksPulled).toBeLessThanOrEqual(4);
+      expect(oversizedError).toMatchObject({
+        code: JsonRpcErrorCode.Forbidden,
+        data: { status: 403, retryable: false },
+      });
+      expect(expectMcpError(oversizedError).data).not.toHaveProperty('reason');
+      expect(oversized.calls).toHaveLength(1);
+    } finally {
+      timeoutSpy.mockRestore();
+    }
   });
   it.each([408, 429, 500, 502, 503, 504])('retries HTTP %s exactly once', async (status) => {
     const { service, calls } = source(() => new Response('plain failure', { status }));

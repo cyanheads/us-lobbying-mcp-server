@@ -185,6 +185,15 @@ export const searchFilings = tool(NAME, {
         'Use uslobbying_list_reference topic methodology for source limitations; retry the source tool after the upstream response format is supported.',
       thrownBy: 'service',
     },
+    {
+      reason: 'source_query_blocked',
+      code: JsonRpcErrorCode.Forbidden,
+      retryable: false,
+      when: 'The official LDA gateway rejected the request query string with an HTML Access Denied response.',
+      recovery:
+        'Reword or simplify text filters to avoid substrings blocked by the LDA gateway (such as "admin" or "login") and retry.',
+      thrownBy: 'service',
+    },
   ],
   async handler(input, requestCtx) {
     const ctx = withToolDeadline(requestCtx);

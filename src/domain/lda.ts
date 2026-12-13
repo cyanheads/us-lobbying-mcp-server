@@ -159,16 +159,28 @@ export const ContributionReportSchema = z
       .describe('Source no-contribution declaration.'),
     comments: text.describe('Complete source comments.'),
     pacs: z.array(JsonValueSchema).optional().describe('All disclosed PAC relationships.'),
+    contribution_item_count: z
+      .number()
+      .int()
+      .nonnegative()
+      .optional()
+      .describe(
+        'Total contribution items in the complete parent report before any matched_items_only filtering.',
+      ),
     contribution_items: z
       .array(ContributionItemSchema)
-      .describe('Complete child list, never a filtered subset.'),
+      .describe(
+        'Contribution items returned for this report: the complete list by default, or only the items at matched_item_indexes when matched_items_only is true with an item-level filter.',
+      ),
     matched_item_indexes: z
       .array(z.number().int().nonnegative())
       .optional()
-      .describe('Derived indexes satisfying all local child predicates.'),
+      .describe(
+        'Derived 0-based indexes into the complete parent contribution_items list satisfying all local item-level predicates; preserved as original positions when matched_items_only is true.',
+      ),
   })
   .catchall(JsonValueSchema)
-  .describe('Complete contribution report and child lists.');
+  .describe('LD-203 contribution report and its returned child items.');
 /** Generic verified LDA list envelope; select the noun schema at the request boundary. */
 export function ldaPageSchema<T extends z.ZodType>(record: T) {
   return z

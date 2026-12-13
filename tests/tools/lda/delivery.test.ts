@@ -554,3 +554,132 @@ describe('include selector', () => {
     },
   );
 });
+
+describe('matched_items_only delivery and cursor binding', () => {
+  const reportWithItems = (n: number) => ({
+    ...filing(n),
+    filing_year: 2025,
+    filing_period: 'mid_year',
+    contribution_items: [
+      {
+        contribution_type: 'feca',
+        contributor_name: 'OTHER PAC',
+        payee_name: 'OTHER FUND',
+        honoree_name: 'Sen. Other',
+        amount: '500.00',
+        date: '2025-01-10',
+      },
+      {
+        contribution_type: 'feca',
+        contributor_name: 'TARGET PAC',
+        payee_name: 'TED CRUZ VICTORY FUND',
+        honoree_name: 'Sen. Ted Cruz',
+        amount: '2500.00',
+        date: '2025-06-16',
+      },
+      {
+        contribution_type: 'feca',
+        contributor_name: 'THIRD PAC',
+        payee_name: 'THIRD FUND',
+        honoree_name: 'Rep. Third',
+        amount: '750.00',
+        date: '2025-06-20',
+      },
+    ],
+  });
+
+  it('binds matched_items_only to cursors across multi-page scans, replays identically, and sends zero extra requests', async () => {
+    respond = twoPages(26, reportWithItems);
+    const first = success(
+      await invoke(getContributions, {
+        filing_year: 2025,
+        honoree: 'Ted Cruz',
+        page_size: 10,
+        matched_items_only: true,
+      }),
+    );
+    expect(first.effective_filters).toMatchObject({ matched_items_only: true });
+    expect(first.report_count_in_batch).toBe(10);
+    expect(first.item_count_in_batch).toBe(10);
+    for (const report of list(first.reports)) {
+      expect(report.contribution_item_count).toBe(3);
+      expect(report.matched_item_indexes).toEqual([1]);
+      expect(list(report.contribution_items)).toHaveLength(1);
+    }
+
+    // Flipping matched_items_only on continuation fails cursor_invalid without fetching.
+    const callsBeforeFlip = calls.length;
+    reason(
+      await invoke(getContributions, { cursor: first.next_cursor, matched_items_only: false }),
+      'cursor_invalid',
+    );
+    expect(calls).toHaveLength(callsBeforeFlip);
+
+    // Repeating matched_items_only: true succeeds and replay returns exact cached response.
+    const second = success(
+      await invoke(getContributions, { cursor: first.next_cursor, matched_items_only: true }),
+    );
+    expect(second.report_count_in_batch).toBe(10);
+    expect(second.item_count_in_batch).toBe(10);
+    const callsBeforeReplay = calls.length;
+    expect(success(await invoke(getContributions, { cursor: first.next_cursor }))).toEqual(second);
+    expect(calls).toHaveLength(callsBeforeReplay);
+
+    // Third call omits matched_items_only and advances to upstream page 2.
+    const third = success(await invoke(getContributions, { cursor: second.next_cursor }));
+    expect(third.output_complete).toBe(true);
+    expect(third.report_count_in_batch).toBe(6);
+    expect(third.item_count_in_batch).toBe(6);
+    for (const report of list(third.reports)) {
+      expect(report.contribution_item_count).toBe(3);
+      expect(report.matched_item_indexes).toEqual([1]);
+      expect(list(report.contribution_items)).toHaveLength(1);
+    }
+    expect(calls).toHaveLength(2);
+    expect(calls.every((url) => !url.searchParams.has('matched_items_only'))).toBe(true);
+  });
+
+  it('normalizes omitted matched_items_only to false so repeating false succeeds and flipping to true fails', async () => {
+    respond = () =>
+      Response.json(page(Array.from({ length: 12 }, (_, n) => reportWithItems(n + 1))));
+    const first = success(
+      await invoke(getContributions, { filing_year: 2025, honoree: 'Ted Cruz', page_size: 10 }),
+    );
+    expect(first.effective_filters).toMatchObject({ matched_items_only: false });
+    expect(first.item_count_in_batch).toBe(30);
+    reason(
+      await invoke(getContributions, { cursor: first.next_cursor, matched_items_only: true }),
+      'cursor_invalid',
+    );
+    const second = success(
+      await invoke(getContributions, { cursor: first.next_cursor, matched_items_only: false }),
+    );
+    expect(second.output_complete).toBe(true);
+    expect(second.report_count_in_batch).toBe(2);
+    expect(second.item_count_in_batch).toBe(6);
+    expect(calls).toHaveLength(1);
+  });
+
+  it('keeps the no-item-filter notice for matched_items_only: true on continuations too', async () => {
+    respond = () =>
+      Response.json(page(Array.from({ length: 12 }, (_, n) => reportWithItems(n + 1))));
+    const first = success(
+      await invoke(getContributions, {
+        filing_year: 2025,
+        page_size: 10,
+        matched_items_only: true,
+      }),
+    );
+    expect(first.item_count_in_batch).toBe(30);
+    expect(first.notices).toEqual(
+      expect.arrayContaining([expect.stringContaining('matched_items_only')]),
+    );
+    const second = success(await invoke(getContributions, { cursor: first.next_cursor }));
+    expect(second.output_complete).toBe(true);
+    expect(second.item_count_in_batch).toBe(6);
+    expect(second.notices).toEqual(
+      expect.arrayContaining([expect.stringContaining('matched_items_only')]),
+    );
+    expect(calls).toHaveLength(1);
+  });
+});

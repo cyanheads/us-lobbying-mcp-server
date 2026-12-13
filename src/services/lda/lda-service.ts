@@ -125,6 +125,75 @@ const STATUS_CODES = new Map<number, JsonRpcErrorCode>([
   [429, JsonRpcErrorCode.RateLimited],
 ]);
 const RETRYABLE_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+const GATEWAY_BLOCK_MAX_BYTES = 16_384;
+const GATEWAY_BLOCK_READ_TIMEOUT_MS = 2_000;
+const HTML_DOCUMENT = /^\s*<(?:!doctype\s+html|html[\s>])/i;
+function isHtmlGatewayBlock(body: string | undefined): boolean {
+  return (
+    body !== undefined &&
+    HTML_DOCUMENT.test(body) &&
+    /<title>\s*access denied\s*<\/title>/i.test(body)
+  );
+}
+function gatewayBlockHint(url: URL): string {
+  const values = [...url.searchParams.values()];
+  if (values.some((value) => /admin/i.test(value)))
+    return 'LDA\'s gateway rejects filter text containing "admin" (including inside words such as "Administration" or "administrative"). Reword the text filter to omit that substring (for example, "Food and Drug" instead of "Food and Drug Administration") and retry.';
+  if (values.some((value) => /login/i.test(value)))
+    return 'LDA\'s gateway rejects filter text containing "login". Reword or omit that term from the text filter and retry.';
+  return 'LDA\'s gateway rejected this query string (commonly triggered by substrings such as "admin" or "login"). Simplify or reword text filters and retry.';
+}
+async function readBoundedErrorPrefix(
+  response: Response,
+  attemptSignal: AbortSignal,
+): Promise<string | undefined> {
+  const stream = response.body;
+  if (!stream) return undefined;
+  const readSignal = AbortSignal.any([
+    attemptSignal,
+    AbortSignal.timeout(GATEWAY_BLOCK_READ_TIMEOUT_MS),
+  ]);
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  let totalBytes = 0;
+  let cancelPromise: Promise<void> | undefined;
+  const onAbort = () => {
+    cancelPromise = reader.cancel(readSignal.reason).catch(() => {});
+  };
+  if (readSignal.aborted) {
+    onAbort();
+    await cancelPromise;
+    return undefined;
+  }
+  readSignal.addEventListener('abort', onAbort, { once: true });
+  try {
+    while (totalBytes < GATEWAY_BLOCK_MAX_BYTES) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const remaining = GATEWAY_BLOCK_MAX_BYTES - totalBytes;
+      const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+      totalBytes += slice.byteLength;
+      text += decoder.decode(slice, { stream: true });
+    }
+    if (readSignal.aborted) return undefined;
+    text += decoder.decode();
+    return text;
+  } catch {
+    return undefined;
+  } finally {
+    readSignal.removeEventListener('abort', onAbort);
+    if (cancelPromise) {
+      await cancelPromise;
+    } else {
+      try {
+        await reader.cancel();
+      } catch {
+        // Stream may already be closed or errored.
+      }
+    }
+  }
+}
 /** Only official endpoint parameters are representable. Runtime validation also rejects unknown keys. */
 export type LdaFilters<N extends LdaNoun> = Partial<
   Record<(typeof allowed)[N][number], string | number | boolean>
@@ -289,8 +358,29 @@ export class LdaService {
                 },
               });
               if (!response.ok) {
-                await response.body?.cancel();
                 const { status } = response;
+                if (
+                  status === 403 &&
+                  url.searchParams.size > 0 &&
+                  !response.headers.get('content-type')?.toLowerCase().includes('json')
+                ) {
+                  const errorBody = await readBoundedErrorPrefix(response, exchange);
+                  signal.throwIfAborted();
+                  if (isHtmlGatewayBlock(errorBody)) {
+                    throw new McpError(
+                      JsonRpcErrorCode.Forbidden,
+                      'The official LDA gateway blocked this query string.',
+                      {
+                        reason: 'source_query_blocked',
+                        status,
+                        retryable: false,
+                        recovery: { hint: gatewayBlockHint(url) },
+                      },
+                    );
+                  }
+                } else {
+                  await response.body?.cancel();
+                }
                 const code =
                   STATUS_CODES.get(status) ??
                   (status >= 500
@@ -321,7 +411,7 @@ export class LdaService {
               throw error;
             }
             exchange.throwIfAborted();
-            if (/^\s*<(?:!doctype\s+html|html[\s>])/i.test(body))
+            if (HTML_DOCUMENT.test(body))
               throw serviceUnavailable('LDA returned HTML instead of JSON.', { retryable: true });
             let value: unknown;
             try {
