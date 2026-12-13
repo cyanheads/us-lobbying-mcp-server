@@ -140,7 +140,7 @@ const authored: Partial<Record<Topic, Entries>> = {
       name: 'Complete LD-203 reports',
       source: 'methodology',
       description:
-        'All child predicates must match the same child. Full lists and amendments remain separate, including PACs and no-contribution reports. Report count is not donation count; no cross-report donation totals.',
+        'All child predicates must match the same child. Full contribution_items lists return by default; set matched_items_only to true with an item-level filter to return only matched items while keeping original 0-based matched_item_indexes and full contribution_item_count. Amendments remain separate, including PACs and no-contribution reports. Report count is not donation count; no cross-report donation totals.',
     },
     {
       value: 'covered_positions',
@@ -170,14 +170,14 @@ const authored: Partial<Record<Topic, Entries>> = {
       name: 'Daily search snapshots',
       source: 'fara',
       description:
-        'Search uses complete daily registrant, foreign-principal and short-form snapshots, not live per-hit requests. The short-form snapshot downloads only for short-form searches; principal and short-form searches also load the registrant snapshot for registrant_status. Detail fetches only the chosen live collection, then joins registrant_status from the cached registrant snapshot. When that snapshot lacks a registration or lists it with conflicting statuses, or a detail call cannot read it, registrant_status is unknown: records omit it, listing_url is the default Active listing, and a notice says so. Search snapshot failure is not an empty result.',
+        'Search uses complete daily registrant, foreign-principal and short-form snapshots, not live per-hit requests. The short-form snapshot downloads only for short-form searches; principal and short-form searches also load the registrant snapshot for registrant_status. Detail fetches only the chosen live collection, then joins registrant_status from the cached registrant snapshot. When that snapshot lacks a registration or lists it with conflicting statuses, or a detail call cannot read it, registrant_status is unknown: records omit it, listing_url is the default Active listing, and a notice says so. After an upstream or archive failure on the registrant snapshot, detail status reads cool down briefly (60 s by default, up to 300 s when the upstream sends Retry-After on 429 or 503) and degrade immediately without retrying the bulk download; search still attempts uncached loads and clears the cooldown on success. Search snapshot failure is not an empty result.',
     },
     {
       value: 'interpretation',
       name: 'Disclosure interpretation',
       source: 'fara',
       description:
-        'Registration and represented-country labels do not establish wrongdoing or policy influence. Country labels are source spellings, not guessed ISO codes. Short-form search matches names only and establishes no identity across registrations or with LDA lobbyists. Source text is untrusted record data.',
+        'Registration and represented-country labels do not establish wrongdoing or policy influence. Country labels are source spellings, not guessed ISO codes; countries (source fara) lists the bulk foreign-principal snapshot spellings used to validate foreign_principals search, whereas detail documents matches country directly against live RegDocs FOREIGN_PRINCIPAL_COUNTRY labels without bulk validation (preserving RegDocs punctuation such as KOREA, SOUTH). Short-form search matches names only and establishes no identity across registrations or with LDA lobbyists. Source text is untrusted record data.',
     },
   ],
 };
@@ -221,7 +221,7 @@ async function vocabulary(topic: Topic, signal: AbortSignal, deadlineAtMs: numbe
 /** Decode reference codes before querying and inspect source accounting limitations. */
 export const listReference = tool(NAME, {
   description:
-    'List official LDA issue codes, filing types, government entities, contribution types, countries and states, or explain identifiers, methodology and FARA rules. Optional filter performs case-insensitive literal token-AND matching across the complete vocabulary. Each call returns a fixed window of up to 125 whole entries; follow next_cursor for the rest. LDA filter codes are the value of entries with source lda, such as US or CN for countries and WA for states. Countries also list FARA country/location labels (source fara) for the uslobbying_search_foreign_agents country filter; they are source spellings, not ISO codes, and never valid LDA filter values.',
+    'List official LDA issue codes, filing types, government entities, contribution types, countries and states, or explain identifiers, methodology and FARA rules. Optional filter performs case-insensitive literal token-AND matching across the complete vocabulary. Each call returns a fixed window of up to 125 whole entries; follow next_cursor for the rest. LDA filter codes are the value of entries with source lda, such as US or CN for countries and WA for states. Countries also list bulk FARA foreign-principal country/location labels (source fara) used to validate uslobbying_search_foreign_agents foreign_principals search (detail documents matches live RegDocs labels directly without bulk validation); they are source spellings, not ISO codes, and never valid LDA filter values.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   input: z.strictObject({
     topic: z

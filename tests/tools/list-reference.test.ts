@@ -285,6 +285,11 @@ describe('reference contracts', () => {
     expect(selection?.description).toContain('semiannual through 2007 and quarterly from 2008');
     expect(selection?.description).toContain('off_cycle_period');
     expect(selection?.description).toContain('neither quarterly nor semiannual (non_quarterly)');
+    const contributions = entriesOf(methodology.data).find(
+      (entry) => entry.value === 'contributions',
+    );
+    expect(contributions?.description).toContain('matched_items_only');
+    expect(contributions?.description).toContain('contribution_item_count');
     const rules = await invoke({ topic: 'fara_rules' });
     const byValue = new Map(entriesOf(rules.data).map((entry) => [entry.value, entry.description]));
     expect(byValue.get('status')).toContain('short form');
@@ -292,7 +297,9 @@ describe('reference contracts', () => {
     expect(byValue.get('snapshots')).toContain(
       'Detail fetches only the chosen live collection, then joins registrant_status from the cached registrant snapshot',
     );
+    expect(byValue.get('snapshots')).toContain('cool down briefly');
     expect(byValue.get('interpretation')).toContain('no identity across registrations');
+    expect(byValue.get('interpretation')).toContain('KOREA, SOUTH');
   });
   it('reports the shared constants fetch time as retrieved_at without refetching', async () => {
     const warmed = await settle(getLdaService().constants('issue_codes'));

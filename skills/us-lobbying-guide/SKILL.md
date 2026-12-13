@@ -4,7 +4,7 @@ description: Chain uslobbying_* tools through federal lobbying and foreign-agent
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.1"
+  version: "1.2"
 ---
 
 ## Scope
@@ -58,13 +58,13 @@ Company name → `uslobbying_get_client_profile` resolve → choose `candidates[
 **A lobbyist's LD-203 reports.** Take the `lobbyist_id` from `uslobbying_search_lobbyists` search mode, then call `uslobbying_get_contributions` with it and a `filing_year` from 2008 on.
 
 - Originals and amendments arrive as separate reports and nothing links them; never add items across versions of one period. If you settle on one version per period, take the latest `dt_posted`, the rule the LD-2 analytics use, and say that you chose it.
-- Total the items `matched_item_indexes` points to, not the whole `contribution_items` list. Report and item counts are batch counts, not donations.
+- Total the items `matched_item_indexes` points to, not the whole `contribution_items` list; pass `matched_items_only: true` with an item-level filter to trim `contribution_items` to matched rows while keeping `contribution_item_count` and original 0-based `matched_item_indexes`. Report and item counts are batch counts, not donations.
 - Contribution types are distinct categories (decode them with topic `contribution_types`); PAC entries record relationships, not who paid each item.
 
 **Is a person a registered foreign agent, and for whom.** `uslobbying_search_foreign_agents` search with entity `short_forms`, the name in `name_contains`, and status `all`, since the default `active` hides terminated filings. Repeat with entity `registrants`, since a name can match there too.
 
-- Take each hit's `registration_number` to detail mode. `foreign_principals` (status `all`) lists the registration's principals and does not say which of them this individual worked for; `documents` rows name either the individual of a Short-Form (`short_form_name`) or the principal a document concerns (`foreign_principal_name`), each with its `document_url`; no row pairs an individual with a principal.
-- Search reads a daily snapshot; detail mode reads live and joins `registrant_status` from the daily snapshot. In detail an unreadable snapshot leaves `registrant_status` unknown with a notice and never fails the call; an empty `active` collection points to `status: "all"`. `snapshot_unavailable` still fails search and is an outage, not zero matches.
+- Take each hit's `registration_number` to detail mode. `foreign_principals` (status `all`) lists the registration's principals and does not say which of them this individual worked for; `documents` rows name either the individual of a Short-Form (`short_form_name`) or the principal a document concerns (`foreign_principal_name`), each with its `document_url`, and can be narrowed locally with `document_type` (open FARA label such as `Exhibit AB`, `Informational Materials`, `Short-Form`, `Dissemination Report`) and/or `country` (live RegDocs spelling without bulk validation, such as `KOREA, SOUTH`; only principal-scoped documents such as `Exhibit AB` and `Informational Materials` carry a country); no row pairs an individual with a principal.
+- Search reads a daily snapshot; detail mode reads live and joins `registrant_status` from the daily snapshot. In detail an unreadable snapshot leaves `registrant_status` unknown with a notice and never fails the call, and after an upstream or archive failure detail status reads cool down briefly (60 s default, up to 300 s on `Retry-After`) so repeated detail calls degrade immediately without retrying the bulk ZIP; an empty `active` collection points to `status: "all"`. `snapshot_unavailable` still fails search and is an outage, not zero matches.
 
 **SQL over staged filings.** When `canvas_available` is true, a completed profile or issue scan stages its tables and every final window carries the `canvas_id`. Call `uslobbying_dataframe_describe` with it for the table and column names before writing SQL, then `uslobbying_dataframe_query` with one read-only SELECT. Pass the same `canvas_id` on a later scan's first call to stage its tables beside the first; tables expire at the `expires_at` describe reports.
 
