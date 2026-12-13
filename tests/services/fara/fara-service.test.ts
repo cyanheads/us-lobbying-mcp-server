@@ -1494,6 +1494,1047 @@ describe('detail registrant status', () => {
   );
 });
 
+describe('detail document filtering (#33)', () => {
+  /** Representative live RegDocs rows captured from registrations 6170, 3712, and 7108 plus open corpus labels. */
+  const captured6170Rows = [
+    {
+      DATE_STAMPED: '2026-12-08T00:00:00',
+      REGISTRATION_NUMBER: 6170,
+      FOREIGN_PRINCIPAL_COUNTRY: '',
+      DOCUMENT_TYPE: 'Amendment',
+      REGISTRANT_NAME: 'Mercury Public Affairs, LLC',
+      URL: 'https://efile.fara.gov/docs/6170-Amendment-20261208-18.pdf',
+      SHORT_FORM_NAME: '',
+      FOREIGN_PRINCIPAL_NAME: '',
+    },
+    {
+      DATE_STAMPED: '2026-10-06T00:00:00',
+      REGISTRATION_NUMBER: 6170,
+      FOREIGN_PRINCIPAL_COUNTRY: 'CONGO, DEMOCRATIC REPUBLIC OF THE',
+      DOCUMENT_TYPE: 'Exhibit AB',
+      REGISTRANT_NAME: 'Mercury Public Affairs, LLC',
+      URL: 'https://efile.fara.gov/docs/6170-Exhibit-AB-20261006-6.pdf',
+      SHORT_FORM_NAME: '',
+      FOREIGN_PRINCIPAL_NAME: 'Gecamines SA',
+    },
+    {
+      DATE_STAMPED: '2026-05-13T00:00:00',
+      REGISTRATION_NUMBER: 6170,
+      FOREIGN_PRINCIPAL_COUNTRY: 'KOREA, SOUTH',
+      DOCUMENT_TYPE: 'Exhibit AB',
+      REGISTRANT_NAME: 'Mercury Public Affairs, LLC',
+      URL: 'https://efile.fara.gov/docs/6170-Exhibit-AB-20260513-5.pdf',
+      SHORT_FORM_NAME: '',
+      FOREIGN_PRINCIPAL_NAME: 'Embassy of the Republic of Korea in the USA',
+    },
+    {
+      DATE_STAMPED: '2025-12-23T00:00:00',
+      REGISTRATION_NUMBER: 6170,
+      FOREIGN_PRINCIPAL_COUNTRY: 'QATAR',
+      DOCUMENT_TYPE: 'Exhibit AB',
+      REGISTRANT_NAME: 'Mercury Public Affairs, LLC',
+      URL: 'https://efile.fara.gov/docs/6170-Exhibit-AB-20251223-142.pdf',
+      SHORT_FORM_NAME: '',
+      FOREIGN_PRINCIPAL_NAME: 'Embassy of the State of Qatar',
+    },
+    {
+      DATE_STAMPED: '2023-03-01T00:00:00',
+      REGISTRATION_NUMBER: 6170,
+      FOREIGN_PRINCIPAL_COUNTRY: 'QATAR',
+      DOCUMENT_TYPE: 'Exhibit AB',
+      REGISTRANT_NAME: 'Mercury Public Affairs, LLC',
+      URL: 'https://efile.fara.gov/docs/6170-Exhibit-AB-20230301-120.pdf',
+      SHORT_FORM_NAME: '',
+      FOREIGN_PRINCIPAL_NAME: 'Embassy of the State of Qatar',
+    },
+    {
+      DATE_STAMPED: '2018-07-13T00:00:00',
+      REGISTRATION_NUMBER: 6170,
+      FOREIGN_PRINCIPAL_COUNTRY: 'QATAR',
+      DOCUMENT_TYPE: 'Informational Materials',
+      REGISTRANT_NAME: 'Mercury Public Affairs, LLC',
+      URL: 'https://efile.fara.gov/docs/6170-Informational-Materials-20180713-21.pdf',
+      SHORT_FORM_NAME: '',
+      FOREIGN_PRINCIPAL_NAME: 'Embassy of the State of Qatar',
+    },
+    {
+      DATE_STAMPED: '2017-12-20T00:00:00',
+      REGISTRATION_NUMBER: 6170,
+      FOREIGN_PRINCIPAL_COUNTRY: 'QATAR',
+      DOCUMENT_TYPE: 'Informational Materials',
+      REGISTRANT_NAME: 6170,
+      URL: 'https://efile.fara.gov/docs/6170-Informational-Materials-20171220-631.pdf',
+      SHORT_FORM_NAME: '',
+      FOREIGN_PRINCIPAL_NAME: 'Embassy of the State of Qatar',
+    },
+    {
+      DATE_STAMPED: '2016-01-01T00:00:00',
+      REGISTRATION_NUMBER: 6170,
+      DOCUMENT_TYPE: 'Exhibit D',
+      REGISTRANT_NAME: 'Mercury Public Affairs, LLC',
+      URL: 'https://efile.fara.gov/docs/6170-Exhibit-D-20160101-1.pdf',
+    },
+    {
+      DATE_STAMPED: '2015-01-01T00:00:00',
+      REGISTRATION_NUMBER: 6170,
+      FOREIGN_PRINCIPAL_COUNTRY: null,
+      DOCUMENT_TYPE: 'Supplemental Statement',
+      REGISTRANT_NAME: 'Mercury Public Affairs, LLC',
+      URL: 'https://efile.fara.gov/docs/6170-Supplemental-Statement-20150101-1.pdf',
+    },
+  ];
+  const captured3712Rows = [
+    {
+      DATE_STAMPED: '1995-07-20T00:00:00',
+      REGISTRATION_NUMBER: 3712,
+      FOREIGN_PRINCIPAL_COUNTRY: '',
+      DOCUMENT_TYPE: 'Dissemination Report',
+      REGISTRANT_NAME: 'VERNER, LIIPFERT, BERNHARD, MCPHERSON & HAND, CHARTERED',
+      URL: 'https://efile.fara.gov/docs/3712-Dissemination-Report-19950720-E89WKJ03.pdf',
+      SHORT_FORM_NAME: '',
+      FOREIGN_PRINCIPAL_NAME: '',
+    },
+    {
+      DATE_STAMPED: '1995-06-16T00:00:00',
+      REGISTRATION_NUMBER: 3712,
+      FOREIGN_PRINCIPAL_COUNTRY: '',
+      DOCUMENT_TYPE: 'Dissemination Report',
+      REGISTRANT_NAME: 'VERNER, LIIPFERT, BERNHARD, MCPHERSON & HAND, CHARTERED',
+      URL: 'https://efile.fara.gov/docs/3712-Dissemination-Report-19950616-E89WBW03.pdf',
+      SHORT_FORM_NAME: '',
+      FOREIGN_PRINCIPAL_NAME: '',
+    },
+    {
+      DATE_STAMPED: '1985-12-01T00:00:00',
+      REGISTRATION_NUMBER: 3712,
+      FOREIGN_PRINCIPAL_COUNTRY: '',
+      DOCUMENT_TYPE: 'Exhibit C',
+      REGISTRANT_NAME: 'VERNER, LIIPFERT, BERNHARD, MCPHERSON & HAND, CHARTERED',
+      URL: 'https://efile.fara.gov/docs/3712-Exhibit-C-19851201-D12MA001.pdf',
+      SHORT_FORM_NAME: '',
+      FOREIGN_PRINCIPAL_NAME: '',
+    },
+    {
+      DATE_STAMPED: '1985-01-01T00:00:00',
+      REGISTRATION_NUMBER: 3712,
+      FOREIGN_PRINCIPAL_COUNTRY: '',
+      DOCUMENT_TYPE: 'Conflict Provision',
+      REGISTRANT_NAME: 'VERNER, LIIPFERT, BERNHARD, MCPHERSON & HAND, CHARTERED',
+      URL: 'https://efile.fara.gov/docs/3712-Conflict-Provision-19850101-1.pdf',
+      SHORT_FORM_NAME: '',
+      FOREIGN_PRINCIPAL_NAME: '',
+    },
+  ];
+  const docsBoundary = (
+    rows: Record<string, unknown>[],
+    registrantRows = registrant('6170', 'Mercury Public Affairs, LLC') +
+      registrant('3712', 'Verner Liipfert', '01/01/2003'),
+  ) =>
+    boundary((url) =>
+      url.pathname === REGISTRANTS_ZIP
+        ? snapshotResponse('registrants', registrantRows)
+        : url.pathname.includes('ForeignPrincipals')
+          ? (() => {
+              throw new Error('Unexpected foreign_principals snapshot fetch');
+            })()
+          : Response.json({ ROWSET: { ROW: rows } }),
+    );
+
+  it('characterization: preserves bulk-snapshot country trimming and validation in foreign_principals search', async () => {
+    const { service } = boundary((url) =>
+      url.pathname.includes('ForeignPrincipals')
+        ? snapshotResponse(
+            'foreign_principals',
+            principal('6170', 'Embassy of Korea', 'KOREA SOUTH'),
+          )
+        : snapshotResponse('registrants', registrant('6170', 'Mercury Public Affairs, LLC')),
+    );
+    const matched = await settle(
+      service.search(
+        { entity: 'foreign_principals', country: '  korea south  ' },
+        signal(),
+        deadline(),
+      ),
+    );
+    expect(matched.records).toHaveLength(1);
+    expect(matched.records[0]?.country).toBe('KOREA SOUTH');
+    await expect(
+      settle(
+        service.search(
+          { entity: 'foreign_principals', country: 'KOREA, SOUTH' },
+          signal(),
+          deadline(),
+        ),
+      ),
+    ).rejects.toMatchObject({ data: { reason: 'invalid_filter' } });
+  });
+
+  it('filters detail documents by country and document_type conjunctively and individually without bulk principal fetch', async () => {
+    const { service, calls } = docsBoundary(captured6170Rows);
+    const combined = await settle(
+      service.detail(
+        {
+          detail: 'documents',
+          registration_number: '6170',
+          country: '  qatar  ',
+          document_type: '  exhibit ab  ',
+        },
+        signal(),
+        deadline(),
+      ),
+    );
+    expect(combined.records.map((row) => row.document_url)).toEqual([
+      'https://efile.fara.gov/docs/6170-Exhibit-AB-20251223-142.pdf',
+      'https://efile.fara.gov/docs/6170-Exhibit-AB-20230301-120.pdf',
+    ]);
+    expect(combined.records.every((row) => row.registrant_status === 'active')).toBe(true);
+    expect(calls.map((call) => call.url.pathname)).toEqual([
+      '/api/v1/RegDocs/json/6170',
+      REGISTRANTS_ZIP,
+    ]);
+
+    const qatarAll = await settle(
+      service.detail(
+        { detail: 'documents', registration_number: '6170', country: 'QATAR' },
+        signal(),
+        deadline(),
+      ),
+    );
+    expect(qatarAll.records.map((row) => row.document_type)).toEqual([
+      'Exhibit AB',
+      'Exhibit AB',
+      'Informational Materials',
+      'Informational Materials',
+    ]);
+
+    const koreaPunctuated = await settle(
+      service.detail(
+        { detail: 'documents', registration_number: '6170', country: 'korea, south' },
+        signal(),
+        deadline(),
+      ),
+    );
+    expect(koreaPunctuated.records).toHaveLength(1);
+    expect(koreaPunctuated.records[0]?.country).toBe('KOREA, SOUTH');
+
+    const congoPunctuated = await settle(
+      service.detail(
+        {
+          detail: 'documents',
+          registration_number: '6170',
+          country: 'CONGO, DEMOCRATIC REPUBLIC OF THE',
+        },
+        signal(),
+        deadline(),
+      ),
+    );
+    expect(congoPunctuated.records).toHaveLength(1);
+    expect(congoPunctuated.records[0]?.country).toBe('CONGO, DEMOCRATIC REPUBLIC OF THE');
+  });
+
+  it.each([
+    ['Dissemination Report', 2],
+    ['  exhibit c  ', 1],
+    ['CONFLICT PROVISION', 1],
+  ] as const)(
+    'supports open upstream document_type labels (%s) and requires exact match',
+    async (docType, expectedCount) => {
+      const { service } = docsBoundary(captured3712Rows);
+      const matched = await settle(
+        service.detail(
+          { detail: 'documents', registration_number: '3712', document_type: docType },
+          signal(),
+          deadline(),
+        ),
+      );
+      expect(matched.records).toHaveLength(expectedCount);
+      expect(matched.records.every((row) => row.registrant_status === 'terminated')).toBe(true);
+      const partial = await settle(
+        service.detail(
+          { detail: 'documents', registration_number: '3712', document_type: 'Exhibit' },
+          signal(),
+          deadline(),
+        ),
+      );
+      expect(partial.records).toEqual([]);
+    },
+  );
+
+  it('normalizes blank country and document_type to omitted in detail mode', async () => {
+    const { service } = docsBoundary(captured6170Rows);
+    const all = await settle(
+      service.detail(
+        { detail: 'documents', registration_number: '6170', country: '   ', document_type: '' },
+        signal(),
+        deadline(),
+      ),
+    );
+    expect(all.records).toHaveLength(captured6170Rows.length);
+  });
+
+  it.each([
+    ['foreign_principals', { country: 'QATAR' }],
+    ['foreign_principals', { document_type: 'Exhibit AB' }],
+    ['short_forms', { country: 'QATAR' }],
+    ['short_forms', { document_type: 'Short-Form' }],
+  ] as const)('rejects %s detail with %j before I/O', async (detail, extra) => {
+    const { service, calls } = boundary(() => {
+      throw new Error('Unexpected I/O');
+    });
+    await expect(
+      service.detail({ detail, registration_number: '6170', ...extra }, signal(), deadline()),
+    ).rejects.toMatchObject({ data: { reason: 'invalid_filter' } });
+    expect(calls).toEqual([]);
+  });
+
+  it('emits a factual filtered-empty notice and spends 0 snapshot requests when filters eliminate all fetched documents', async () => {
+    const { service, calls } = docsBoundary(captured6170Rows);
+    const withCountry = await settle(
+      service.detail(
+        {
+          detail: 'documents',
+          registration_number: '6170',
+          document_type: 'Amendment',
+          country: 'QATAR',
+        },
+        signal(),
+        deadline(),
+      ),
+    );
+    expect(withCountry.records).toEqual([]);
+    expect(withCountry.notices).toHaveLength(1);
+    expect(withCountry.notices[0]).toContain('Registration 6170');
+    expect(withCountry.notices[0]).toContain(`${captured6170Rows.length} documents`);
+    expect(withCountry.notices[0]).toContain('Exhibit AB');
+    expect(withCountry.notices[0]).toContain('KOREA, SOUTH');
+    expect(withCountry.notices.join(' ')).not.toContain('never existed');
+    expect(withCountry).not.toHaveProperty('snapshot_source_urls');
+
+    const docTypeOnly = await settle(
+      service.detail(
+        { detail: 'documents', registration_number: '6170', document_type: 'Nonexistent Label' },
+        signal(),
+        deadline(),
+      ),
+    );
+    expect(docTypeOnly.records).toEqual([]);
+    expect(docTypeOnly.notices).toHaveLength(1);
+    expect(docTypeOnly.notices[0]).toContain('Registration 6170');
+    expect(docTypeOnly.notices[0]).toContain(`${captured6170Rows.length} documents`);
+    expect(docTypeOnly.notices[0]).not.toContain('principal-scoped');
+    expect(docTypeOnly.notices.join(' ')).not.toContain('never existed');
+    expect(calls.every((call) => call.url.pathname === '/api/v1/RegDocs/json/6170')).toBe(true);
+
+    // Singular count ("1 document") when upstream has exactly one row.
+    const singleDoc = docsBoundary([captured6170Rows[0]!]);
+    const singleFiltered = await settle(
+      singleDoc.service.detail(
+        { detail: 'documents', registration_number: '6170', document_type: 'Exhibit AB' },
+        signal(),
+        deadline(),
+      ),
+    );
+    expect(singleFiltered.notices).toEqual([
+      'Registration 6170 has 1 document, none matching document_type "Exhibit AB"; omit the filter to inspect the full document list.',
+    ]);
+    expect(singleDoc.calls.map((call) => call.url.pathname)).toEqual(['/api/v1/RegDocs/json/6170']);
+  });
+
+  it('preserves the truly-empty notice when upstream ROWSET is empty even with filters set', async () => {
+    const { service, calls } = boundary(() => Response.json({ ROWSET: '' }));
+    const result = await settle(
+      service.detail(
+        {
+          detail: 'documents',
+          registration_number: '9999',
+          country: 'QATAR',
+          document_type: 'Exhibit AB',
+        },
+        signal(),
+        deadline(),
+      ),
+    );
+    expect(result.records).toEqual([]);
+    expect(result.notices).toEqual([
+      'An empty FARA detail collection does not establish that the registration never existed.',
+    ]);
+    expect(calls.map((call) => call.url.pathname)).toEqual(['/api/v1/RegDocs/json/9999']);
+  });
+});
+
+describe('detail registrant status cooldown (#30)', () => {
+  const zipCalls = (calls: { url: URL }[]) =>
+    calls.filter((call) => call.url.pathname === REGISTRANTS_ZIP).length;
+  it.each([
+    ['HTTP 404', () => new Response('missing', { status: 404 }), 1],
+    ['HTTP 503', () => new Response('unavailable', { status: 503 }), 2],
+    ['HTTP 429', () => new Response('rate limited', { status: 429 }), 2],
+    [
+      'network error',
+      () => {
+        throw new TypeError('Synthetic fetch failure');
+      },
+      2,
+    ],
+    ['malformed ZIP', () => new Response('not zip bytes'), 1],
+    ['malformed XML', () => xmlResponse('Registrants', '<REGISTRANTS><BROKEN></REGISTRANTS>'), 1],
+  ] as const)(
+    'skips registrant snapshot for 60 s after %s and recovers on expiry',
+    async (_label, failure, firstZipAttempts) => {
+      vi.spyOn(Math, 'random').mockReturnValue(0);
+      let failing = true;
+      const { service, calls } = detailBoundary('short_forms', '7108', () =>
+        failing ? failure() : snapshotResponse('registrants', firms),
+      );
+      const first = await settle(
+        service.detail(
+          { detail: 'short_forms', registration_number: '7108' },
+          signal(),
+          deadline(),
+        ),
+      );
+      const failedAt = Date.now();
+      expect(first.notices).toContain(unknown(1, 1, UNREAD));
+      expect(zipCalls(calls)).toBe(firstZipAttempts);
+
+      // Just before 60 s expiry: 0 ZIP requests, 0 extra pacer slots.
+      failing = false;
+      vi.setSystemTime(failedAt + 59_999);
+      const beforeZipCount = zipCalls(calls);
+      const second = await settle(
+        service.detail(
+          { detail: 'short_forms', registration_number: '7108' },
+          signal(),
+          deadline(),
+        ),
+      );
+      expect(second.notices).toContain(unknown(1, 1, UNREAD));
+      expect(second.records[0]).not.toHaveProperty('registrant_status');
+      expect(zipCalls(calls)).toBe(beforeZipCount);
+
+      // At 60 s expiry: retries ZIP, caches snapshot, attaches registrant_status.
+      vi.setSystemTime(failedAt + 60_000);
+      const third = await settle(
+        service.detail(
+          { detail: 'short_forms', registration_number: '7108' },
+          signal(),
+          deadline(),
+        ),
+      );
+      expect(third.records[0]).toMatchObject({
+        registrant_status: 'terminated',
+        listing_url: TERMINATED,
+      });
+      expect(zipCalls(calls)).toBe(beforeZipCount + 1);
+    },
+  );
+
+  it('arms a fresh 60 s cooldown when the post-expiry retry also fails', async () => {
+    const { service, calls } = detailBoundary(
+      'short_forms',
+      '7108',
+      () => new Response('missing', { status: 404 }),
+    );
+    await settle(
+      service.detail({ detail: 'short_forms', registration_number: '7108' }, signal(), deadline()),
+    );
+    const firstFailedAt = Date.now();
+    vi.setSystemTime(firstFailedAt + 60_000);
+    await settle(
+      service.detail({ detail: 'short_forms', registration_number: '7108' }, signal(), deadline()),
+    );
+    const secondFailedAt = Date.now();
+    expect(zipCalls(calls)).toBe(2);
+    vi.setSystemTime(secondFailedAt + 30_000);
+    await settle(
+      service.detail({ detail: 'short_forms', registration_number: '7108' }, signal(), deadline()),
+    );
+    expect(zipCalls(calls)).toBe(2);
+  });
+
+  it('arms a 60 s cooldown after a sole-waiter 15 s stalled body', async () => {
+    let stall = true;
+    const { service, calls } = detailBoundary('short_forms', '7108', (init) =>
+      stall ? stalledBody(init) : snapshotResponse('registrants', firms),
+    );
+    const first = await settle(
+      service.detail({ detail: 'short_forms', registration_number: '7108' }, signal(), deadline()),
+    );
+    const stalledAt = Date.now();
+    expect(first.notices).toContain(unknown(1, 1, UNREAD));
+    expect(zipCalls(calls)).toBe(1);
+
+    stall = false;
+    vi.setSystemTime(stalledAt + 59_999);
+    const degraded = await settle(
+      service.detail({ detail: 'short_forms', registration_number: '7108' }, signal(), deadline()),
+    );
+    expect(degraded.notices).toContain(unknown(1, 1, UNREAD));
+    expect(zipCalls(calls)).toBe(1);
+
+    vi.setSystemTime(stalledAt + 60_000);
+    const recovered = await settle(
+      service.detail({ detail: 'short_forms', registration_number: '7108' }, signal(), deadline()),
+    );
+    expect(recovered.records[0]?.registrant_status).toBe('terminated');
+    expect(zipCalls(calls)).toBe(2);
+  });
+
+  it('degrades empty active collections during cooldown with 0 ZIP requests and the unread emptyActiveNote', async () => {
+    const { service, calls } = boundary((url) =>
+      url.pathname === REGISTRANTS_ZIP
+        ? new Response('missing', { status: 404 })
+        : Response.json({ ROWSET: '' }),
+    );
+    const first = await settle(
+      service.detail({ registration_number: '5926' }, signal(), deadline()),
+    );
+    expect(first.notices).toContain(
+      `Registration 5926 has no active foreign-principal records; status all also returns terminated ones. Its registrant status is unknown: ${UNREAD}.`,
+    );
+    expect(zipCalls(calls)).toBe(1);
+    const second = await settle(
+      service.detail({ registration_number: '5926' }, signal(), deadline()),
+    );
+    expect(second.notices).toEqual(first.notices);
+    expect(zipCalls(calls)).toBe(1);
+  });
+
+  it.each([
+    [503, 'delta 120 s', () => '120', 120_000],
+    [429, 'delta 120 s', () => '120', 120_000],
+    [503, 'floor at 60 s for delta 20 s', () => '20', 60_000],
+    [429, 'floor at 60 s for delta 20 s', () => '20', 60_000],
+    [503, 'cap at 300 s for delta 600 s', () => '600', 300_000],
+    [429, 'cap at 300 s for delta 600 s', () => '600', 300_000],
+    [503, 'HTTP-date +180 s', (now: number) => new Date(now + 180_000).toUTCString(), 180_000],
+    [429, 'HTTP-date +180 s', (now: number) => new Date(now + 180_000).toUTCString(), 180_000],
+    [503, 'past HTTP-date falls back to 60 s', () => 'Sat, 24 Oct 2026 00:00:00 GMT', 60_000],
+    [503, 'unparseable Retry-After falls back to 60 s', () => 'not-a-date', 60_000],
+    [404, 'non-429/503 ignores Retry-After 180 s and uses 60 s', () => '180', 60_000],
+  ] as const)('HTTP %s %s', async (status, _label, makeHeader, expectedCooldownMs) => {
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    let failing = true;
+    let responseAt = 0;
+    const { service, calls } = detailBoundary('short_forms', '7108', () => {
+      if (!failing) return snapshotResponse('registrants', firms);
+      responseAt = Date.now();
+      return new Response('err', {
+        status,
+        headers: { 'Retry-After': makeHeader(responseAt) },
+      });
+    });
+    await settle(
+      service.detail({ detail: 'short_forms', registration_number: '7108' }, signal(), deadline()),
+    );
+    const finishedAt = Date.now();
+    const zipCallsAfterFirst = zipCalls(calls);
+    failing = false;
+    // HTTP-date truncates to whole seconds; measure from the response timestamp for Retry-After windows.
+    const baseAt =
+      expectedCooldownMs > 60_000 ? Math.floor(responseAt / 1_000) * 1_000 : finishedAt;
+    vi.setSystemTime(baseAt + expectedCooldownMs - 1_500);
+    const during = await settle(
+      service.detail({ detail: 'short_forms', registration_number: '7108' }, signal(), deadline()),
+    );
+    expect(during.notices).toContain(unknown(1, 1, UNREAD));
+    expect(zipCalls(calls)).toBe(zipCallsAfterFirst);
+
+    vi.setSystemTime(finishedAt + expectedCooldownMs + 1_000);
+    const after = await settle(
+      service.detail({ detail: 'short_forms', registration_number: '7108' }, signal(), deadline()),
+    );
+    expect(after.records[0]?.registrant_status).toBe('terminated');
+    expect(zipCalls(calls)).toBe(zipCallsAfterFirst + 1);
+  });
+
+  it('never shortens an already-longer cooldown when a subsequent search load fails with 404', async () => {
+    let zipMode: '503' | '404' | 'ok' = '503';
+    const { service, calls } = detailBoundary('short_forms', '7108', () =>
+      zipMode === '503'
+        ? new Response('busy', { status: 503, headers: { 'Retry-After': '180' } })
+        : zipMode === '404'
+          ? new Response('missing', { status: 404 })
+          : snapshotResponse('registrants', firms),
+    );
+    await settle(
+      service.detail({ detail: 'short_forms', registration_number: '7108' }, signal(), deadline()),
+    );
+    const armedAt = Date.now();
+    // 10 s later, search() fails with 404 (60 s default): must not shorten the 180 s window.
+    zipMode = '404';
+    vi.setSystemTime(armedAt + 10_000);
+    await expect(settle(service.search({}, signal(), deadline()))).rejects.toMatchObject({
+      data: { reason: 'snapshot_unavailable' },
+    });
+    const zipCount = zipCalls(calls);
+    zipMode = 'ok';
+    vi.setSystemTime(armedAt + 100_000);
+    const stillCooling = await settle(
+      service.detail({ detail: 'short_forms', registration_number: '7108' }, signal(), deadline()),
+    );
+    expect(stillCooling.notices).toContain(unknown(1, 1, UNREAD));
+    expect(zipCalls(calls)).toBe(zipCount);
+  });
+
+  it('arms cooldown when detail 15 s bound aborts mid-retry-sleep after HTTP 503 with Retry-After', async () => {
+    let failing = true;
+    const { service, calls } = detailBoundary('short_forms', '7108', () =>
+      failing
+        ? new Response('unavailable', { status: 503, headers: { 'Retry-After': '25' } })
+        : snapshotResponse('registrants', firms),
+    );
+    const first = await settle(
+      service.detail({ detail: 'short_forms', registration_number: '7108' }, signal(), deadline()),
+    );
+    const abortedAt = Date.now();
+    expect(first.notices).toContain(unknown(1, 1, UNREAD));
+    // Attempt 1 returned 503 Retry-After: 25 s; 15 s bound aborted mid-sleep before attempt 2.
+    expect(zipCalls(calls)).toBe(1);
+
+    failing = false;
+    vi.setSystemTime(abortedAt + 59_999);
+    const during = await settle(
+      service.detail({ detail: 'short_forms', registration_number: '7108' }, signal(), deadline()),
+    );
+    expect(during.notices).toContain(unknown(1, 1, UNREAD));
+    expect(zipCalls(calls)).toBe(1);
+
+    vi.setSystemTime(abortedAt + 60_000);
+    const after = await settle(
+      service.detail({ detail: 'short_forms', registration_number: '7108' }, signal(), deadline()),
+    );
+    expect(after.records[0]?.registrant_status).toBe('terminated');
+    expect(zipCalls(calls)).toBe(2);
+  });
+
+  it('does not arm cooldown when budget is exhausted before reserve (budgetMs <= 0)', async () => {
+    const { service, calls } = boundary((url) =>
+      url.pathname === REGISTRANTS_ZIP
+        ? snapshotResponse('registrants', firms)
+        : new Promise<Response>((resolve) =>
+            setTimeout(
+              () => resolve(Response.json({ ROWSET: { ROW: liveRow('short_forms', '7108') } })),
+              5_000,
+            ),
+          ),
+    );
+    const first = await settle(
+      service.detail(
+        { detail: 'short_forms', registration_number: '7108' },
+        signal(),
+        Date.now() + 6_000,
+      ),
+    );
+    expect(first.notices).toContain(unknown(1, 1, UNREAD));
+    expect(zipCalls(calls)).toBe(0);
+    const second = await settle(
+      service.detail({ detail: 'short_forms', registration_number: '7108' }, signal(), deadline()),
+    );
+    expect(second.records[0]?.registrant_status).toBe('terminated');
+    expect(zipCalls(calls)).toBe(1);
+  });
+
+  it('does not arm cooldown on a reserve-clamped status read budget', async () => {
+    let stall = true;
+    const clamped = detailBoundary('short_forms', '7108', (init) =>
+      stall ? stalledBody(init) : snapshotResponse('registrants', firms),
+    );
+    const clampedResult = await settle(
+      clamped.service.detail(
+        { detail: 'short_forms', registration_number: '7108' },
+        signal(),
+        Date.now() + 10_000,
+      ),
+    );
+    expect(clampedResult.notices).toContain(unknown(1, 1, UNREAD));
+    stall = false;
+    const afterClamped = await settle(
+      clamped.service.detail(
+        { detail: 'short_forms', registration_number: '7108' },
+        signal(),
+        deadline(),
+      ),
+    );
+    expect(afterClamped.records[0]?.registrant_status).toBe('terminated');
+    expect(zipCalls(clamped.calls)).toBe(2);
+  });
+
+  it('does not arm cooldown when caller cancels during status read', async () => {
+    const controller = new AbortController();
+    const reason = new DOMException('Cancelled', 'AbortError');
+    let cancelOnce = true;
+    const { service, calls } = detailBoundary('short_forms', '7108', (init) => {
+      if (!cancelOnce) return snapshotResponse('registrants', firms);
+      cancelOnce = false;
+      controller.abort(reason);
+      return stalledBody(init);
+    });
+    await expect(
+      settle(
+        service.detail(
+          { detail: 'short_forms', registration_number: '7108' },
+          controller.signal,
+          deadline(),
+        ),
+      ),
+    ).rejects.toBe(reason);
+    const next = await settle(
+      service.detail({ detail: 'short_forms', registration_number: '7108' }, signal(), deadline()),
+    );
+    expect(next.records[0]?.registrant_status).toBe('terminated');
+    expect(zipCalls(calls)).toBe(2);
+  });
+
+  it('does not arm cooldown when call deadline expires during status read', async () => {
+    const deadlines: AbortController[] = [];
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+      const controller = new AbortController();
+      if (ms === TOOL_DEADLINE_MS) deadlines.push(controller);
+      return controller.signal;
+    });
+    let expireOnce = true;
+    const { service, calls } = detailBoundary('short_forms', '7108', (init) => {
+      if (!expireOnce) return snapshotResponse('registrants', firms);
+      expireOnce = false;
+      for (const dl of deadlines) dl.abort(new DOMException('Call deadline', 'TimeoutError'));
+      return stalledBody(init);
+    });
+    await expect(
+      settle(
+        service.detail(
+          { detail: 'short_forms', registration_number: '7108' },
+          signal(),
+          deadline(),
+        ),
+      ),
+    ).rejects.toMatchObject({ name: 'TimeoutError' });
+    timeoutSpy.mockRestore();
+    const next = await settle(
+      service.detail({ detail: 'short_forms', registration_number: '7108' }, signal(), deadline()),
+    );
+    expect(next.records[0]?.registrant_status).toBe('terminated');
+    expect(zipCalls(calls)).toBe(2);
+  });
+
+  it('does not arm cooldown when detail times out while a concurrent search holds SingleFlight', async () => {
+    let firstZip = true;
+    const { service } = detailBoundary('short_forms', '7108', (init) => {
+      if (firstZip) {
+        firstZip = false;
+        return new Promise((_resolve, reject) =>
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), {
+            once: true,
+          }),
+        );
+      }
+      return snapshotResponse('registrants', firms);
+    });
+    let detailDone = false;
+    const detailCall = service
+      .detail({ detail: 'short_forms', registration_number: '7108' }, signal(), deadline())
+      .finally(() => {
+        detailDone = true;
+      });
+    await vi.advanceTimersByTimeAsync(1_000);
+    // Join with search(), then let detail's 15 s bound fire while search still holds the flight.
+    const searchController = new AbortController();
+    const searchCall = service
+      .search({ status: 'all' }, searchController.signal, deadline())
+      .catch((error) => error);
+    await vi.advanceTimersByTimeAsync(14_000);
+    await turns(() => detailDone);
+    const degraded = await detailCall;
+    expect(degraded.notices).toContain(unknown(1, 1, UNREAD));
+    // Cancel the search so the snapshot stays uncached — cooldown must still be unarmed!
+    searchController.abort(new DOMException('Cancelled', 'AbortError'));
+    await searchCall;
+    const retry = await settle(
+      service.detail({ detail: 'short_forms', registration_number: '7108' }, signal(), deadline()),
+    );
+    expect(retry.records[0]?.registrant_status).toBe('terminated');
+  });
+
+  it('does not arm cooldown when bound fires before pacer dispatches the bulk fetch', async () => {
+    // Queue 4 live calls ahead of the status read so 4 * 4.1 s = 16.4 s > 15 s status bound.
+    const { service, calls } = boundary((url) =>
+      url.pathname === REGISTRANTS_ZIP
+        ? snapshotResponse('registrants', firms)
+        : url.pathname.includes('/RegDocs/')
+          ? Response.json({ ROWSET: '' })
+          : Response.json({ ROWSET: { ROW: liveRow('short_forms', '7108') } }),
+    );
+    const detailCall = service.detail(
+      { detail: 'short_forms', registration_number: '7108' },
+      signal(),
+      deadline(),
+    );
+    // Enqueue 4 empty RegDocs live calls right after call 0 starts, before detailCall's status read enters pacer.
+    const queued = [1, 2, 3, 4].map((n) =>
+      service.detail({ detail: 'documents', registration_number: String(n) }, signal(), deadline()),
+    );
+    const [first] = await settle(Promise.all([detailCall, ...queued]));
+    expect(first.notices).toContain(unknown(1, 1, UNREAD));
+    expect(zipCalls(calls)).toBe(0);
+    // Cooldown must NOT be armed: the next detail call reads the ZIP immediately and succeeds.
+    const next = await settle(
+      service.detail({ detail: 'short_forms', registration_number: '7108' }, signal(), deadline()),
+    );
+    expect(next.records[0]?.registrant_status).toBe('terminated');
+    expect(zipCalls(calls)).toBe(1);
+  });
+
+  it('does not arm cooldown on a programmer error during status read', async () => {
+    let failOnce = true;
+    const boom = new Error('Synthetic programmer failure');
+    const { service } = detailBoundary('short_forms', '7108', () => {
+      if (failOnce) {
+        failOnce = false;
+        throw boom;
+      }
+      return snapshotResponse('registrants', firms);
+    });
+    await expect(
+      settle(
+        service.detail(
+          { detail: 'short_forms', registration_number: '7108' },
+          signal(),
+          deadline(),
+        ),
+      ),
+    ).rejects.toBe(boom);
+    const next = await settle(
+      service.detail({ detail: 'short_forms', registration_number: '7108' }, signal(), deadline()),
+    );
+    expect(next.records[0]?.registrant_status).toBe('terminated');
+  });
+
+  it('lets search() ignore and clear detail cooldown, and arms detail cooldown when search() fails', async () => {
+    let zipOk = false;
+    const { service, calls } = detailBoundary('short_forms', '7108', () =>
+      zipOk ? snapshotResponse('registrants', firms) : new Response('missing', { status: 404 }),
+    );
+    // 1. Failed search() arms detail cooldown.
+    await expect(settle(service.search({}, signal(), deadline()))).rejects.toMatchObject({
+      data: { reason: 'snapshot_unavailable' },
+    });
+    expect(zipCalls(calls)).toBe(1);
+    const degraded = await settle(
+      service.detail({ detail: 'short_forms', registration_number: '7108' }, signal(), deadline()),
+    );
+    expect(degraded.notices).toContain(unknown(1, 1, UNREAD));
+    expect(zipCalls(calls)).toBe(1);
+
+    // 2. search() ignores detail cooldown and succeeds, clearing the cooldown and warming the cache.
+    zipOk = true;
+    const searched = await settle(service.search({}, signal(), deadline()));
+    expect(searched.records.length).toBeGreaterThan(0);
+    expect(zipCalls(calls)).toBe(2);
+
+    // 3. Subsequent detail() reads the warm cache with 0 new ZIP requests.
+    const enriched = await settle(
+      service.detail({ detail: 'short_forms', registration_number: '7108' }, signal(), deadline()),
+    );
+    expect(enriched.records[0]?.registrant_status).toBe('terminated');
+    expect(zipCalls(calls)).toBe(2);
+  });
+
+  it('skips status read without arming cooldown when pacer.cooldown.remainingMs >= budgetMs, and proceeds when smaller', async () => {
+    let rateLimitSeconds = 20;
+    let trigger429 = true;
+    const { service, calls } = boundary((url) => {
+      if (url.pathname === REGISTRANTS_ZIP) return snapshotResponse('registrants', firms);
+      if (trigger429 && url.pathname.endsWith('/9999')) {
+        trigger429 = false;
+        return new Response('Request rate too high', {
+          status: 429,
+          headers: { 'Retry-After': String(rateLimitSeconds) },
+        });
+      }
+      /**
+       * Primary call for 7108 takes 5 s (> 4.1 s minStartGapMs) so queued call 9999 dispatches
+       * immediately when 7108's primary finishes, closing the shared pacer cooldown before registrantsWithin().
+       */
+      return new Promise<Response>((resolve) =>
+        setTimeout(
+          () => resolve(Response.json({ ROWSET: { ROW: liveRow('short_forms', '7108') } })),
+          5_000,
+        ),
+      );
+    });
+
+    // Side 1: pacer.cooldown.remainingMs (20 s) >= budgetMs (15 s) -> degrades with 0 ZIP calls, does NOT arm registrantsCooldownUntilMs.
+    const detail1 = service.detail(
+      { detail: 'short_forms', registration_number: '7108' },
+      signal(),
+      deadline(),
+    );
+    await vi.advanceTimersByTimeAsync(1_000);
+    const rateLimitedCall = service
+      .detail({ registration_number: '9999' }, signal(), Date.now() + 6_000)
+      .catch((error) => error);
+    const [res1, err1] = await settle(Promise.all([detail1, rateLimitedCall]));
+    expect(err1).toMatchObject({ data: { reason: 'source_rate_limited' } });
+    expect(res1.notices).toContain(unknown(1, 1, UNREAD));
+    expect(zipCalls(calls)).toBe(0);
+
+    // Advance 20 s so pacer.cooldown opens; registrantsCooldownUntilMs must NOT have been armed (60 s has NOT elapsed!).
+    vi.setSystemTime(Date.now() + 20_000);
+    // Side 2: pacer.cooldown.remainingMs (10 s) < budgetMs (15 s) -> waits for gate and succeeds!
+    rateLimitSeconds = 10;
+    trigger429 = true;
+    const detail2 = service.detail(
+      { detail: 'short_forms', registration_number: '7108' },
+      signal(),
+      deadline(),
+    );
+    await vi.advanceTimersByTimeAsync(1_000);
+    const rateLimitedCall2 = service
+      .detail({ registration_number: '9999' }, signal(), Date.now() + 6_000)
+      .catch((error) => error);
+    const [res2, err2] = await settle(Promise.all([detail2, rateLimitedCall2]));
+    expect(err2).toMatchObject({ data: { reason: 'source_rate_limited' } });
+    expect(res2.records[0]?.registrant_status).toBe('terminated');
+    expect(zipCalls(calls)).toBe(1);
+  });
+
+  it('does not arm cooldown on pacer_shed when the pacer queue is full', async () => {
+    let releaseBlocker!: (response: Response) => void;
+    const { service, calls } = boundary((url) => {
+      if (url.pathname === REGISTRANTS_ZIP) return snapshotResponse('registrants', firms);
+      if (url.pathname.endsWith('/100'))
+        return new Promise<Response>((resolve) => {
+          releaseBlocker = resolve;
+        });
+      return Response.json({ ROWSET: '' });
+    });
+    // Hold the single concurrency slot, fill maxQueueDepth (32), then search('registrants') gets pacer_shed.
+    const fillerController = new AbortController();
+    const blocker = service.detail(
+      { detail: 'documents', registration_number: '100' },
+      signal(),
+      Date.now() + 200_000,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    const fillers = Array.from({ length: 32 }, (_, i) =>
+      service
+        .detail(
+          { detail: 'documents', registration_number: String(200 + i) },
+          fillerController.signal,
+          Date.now() + 200_000,
+        )
+        .catch(() => undefined),
+    );
+    await expect(service.search({}, signal(), Date.now() + 200_000)).rejects.toMatchObject({
+      data: { reason: 'pacer_shed' },
+    });
+    expect(zipCalls(calls)).toBe(0);
+    // Abort queued fillers and release blocker, then verify cooldown was NOT armed.
+    fillerController.abort(new DOMException('Done', 'AbortError'));
+    releaseBlocker(Response.json({ ROWSET: '' }));
+    await settle(Promise.all([blocker, ...fillers]));
+    const { service: detailSvc, calls: detailCalls } = detailBoundary('short_forms', '7108', () =>
+      snapshotResponse('registrants', firms),
+    );
+    const recovered = await settle(
+      detailSvc.detail(
+        { detail: 'short_forms', registration_number: '7108' },
+        signal(),
+        deadline(),
+      ),
+    );
+    expect(recovered.records[0]?.registrant_status).toBe('terminated');
+    expect(zipCalls(detailCalls)).toBe(1);
+  });
+
+  it('arms cooldown when attempt 1 gets HTTP 503 and retry attempt 2 hits pacer_shed', async () => {
+    let releaseBlocker!: (response: Response) => void;
+    const fillerController = new AbortController();
+    const fillers: Promise<unknown>[] = [];
+    let blocker: Promise<unknown> | undefined;
+    let firstZip = true;
+    const { service, calls } = boundary((url) => {
+      if (url.pathname === REGISTRANTS_ZIP) {
+        if (firstZip) {
+          firstZip = false;
+          // Fill the pacer queue during the 10 s retry backoff so attempt 2 hits pacer_shed.
+          setTimeout(() => {
+            blocker = service
+              .detail(
+                { detail: 'documents', registration_number: '100' },
+                signal(),
+                Date.now() + 200_000,
+              )
+              .catch(() => undefined);
+            setTimeout(() => {
+              for (let i = 0; i < 32; i++) {
+                fillers.push(
+                  service
+                    .detail(
+                      { detail: 'documents', registration_number: String(200 + i) },
+                      fillerController.signal,
+                      Date.now() + 200_000,
+                    )
+                    .catch(() => undefined),
+                );
+              }
+            }, 10);
+          }, 4_500);
+          return new Response('unavailable', { status: 503 });
+        }
+        return snapshotResponse('registrants', firms);
+      }
+      if (url.pathname.endsWith('/100'))
+        return new Promise<Response>((resolve) => {
+          releaseBlocker = resolve;
+        });
+      if (url.pathname.endsWith('/7108'))
+        return Response.json({ ROWSET: { ROW: liveRow('short_forms', '7108') } });
+      return Response.json({ ROWSET: '' });
+    });
+    await expect(settle(service.search({}, signal(), Date.now() + 200_000))).rejects.toMatchObject({
+      data: { reason: 'pacer_shed' },
+    });
+    expect(zipCalls(calls)).toBe(1);
+    fillerController.abort(new DOMException('Done', 'AbortError'));
+    releaseBlocker(Response.json({ ROWSET: '' }));
+    await settle(Promise.all([blocker, ...fillers]));
+    vi.setSystemTime(Date.now() + 5_000);
+    const degraded = await settle(
+      service.detail({ detail: 'short_forms', registration_number: '7108' }, signal(), deadline()),
+    );
+    expect(degraded.notices).toContain(unknown(1, 1, UNREAD));
+    expect(zipCalls(calls)).toBe(1);
+  });
+
+  it('arms cooldown when a reserve-clamped detail budget aborts mid-retry-sleep after HTTP 503 Retry-After', async () => {
+    let zipAttempt = 0;
+    const { service, calls } = detailBoundary('short_forms', '7108', () => {
+      zipAttempt += 1;
+      return zipAttempt === 1
+        ? new Response('unavailable', { status: 503, headers: { 'Retry-After': '25' } })
+        : snapshotResponse('registrants', firms);
+    });
+    // Reserve-clamped budget: 9_000 - 1_000 = 8_000 ms (< 15_000 ms STATUS_READ_MS); withRetry sleeps 25 s, so 8 s bound aborts mid-sleep.
+    const first = await settle(
+      service.detail(
+        { detail: 'short_forms', registration_number: '7108' },
+        signal(),
+        Date.now() + 9_000,
+      ),
+    );
+    expect(first.notices).toContain(unknown(1, 1, UNREAD));
+    expect(zipCalls(calls)).toBe(1);
+    // 5 s later is inside the 60 s floored cooldown -> 0 new ZIP calls.
+    vi.setSystemTime(Date.now() + 5_000);
+    const second = await settle(
+      service.detail({ detail: 'short_forms', registration_number: '7108' }, signal(), deadline()),
+    );
+    expect(second.notices).toContain(unknown(1, 1, UNREAD));
+    expect(zipCalls(calls)).toBe(1);
+  });
+});
+
 describe('transport and shared snapshot lifetime', () => {
   it('refuses snapshot redirects once without contacting the supplied target', async () => {
     const { service, calls } = boundary(

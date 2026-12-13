@@ -241,6 +241,7 @@ describe('FARA delivery counts', () => {
       'country',
       'cursor',
       'detail',
+      'document_type',
       'entity',
       'mode',
       'name_contains',
@@ -584,10 +585,27 @@ describe('FARA tool invocation', () => {
     { mode: 'detail' },
     { registration_number: '1' },
     { detail: 'documents' },
+    { document_type: 'Exhibit AB' },
+    { entity: 'foreign_principals', document_type: 'Exhibit AB' },
     { country: 'Canada' },
     { entity: 'short_forms', country: 'Canada' },
     { mode: 'detail', registration_number: '1', entity: 'registrants' },
     { mode: 'detail', registration_number: '1', name_contains: 'x' },
+    { mode: 'detail', registration_number: '1', country: 'QATAR' },
+    { mode: 'detail', registration_number: '1', detail: 'foreign_principals', country: 'QATAR' },
+    { mode: 'detail', registration_number: '1', detail: 'short_forms', country: 'QATAR' },
+    {
+      mode: 'detail',
+      registration_number: '1',
+      detail: 'foreign_principals',
+      document_type: 'Exhibit AB',
+    },
+    {
+      mode: 'detail',
+      registration_number: '1',
+      detail: 'short_forms',
+      document_type: 'Short-Form',
+    },
     { mode: 'detail', registration_number: '1', detail: 'documents', status: 'active' },
   ])('rejects conflicting selectors before fetch %j', async (input) => {
     const calls = install(() => {
@@ -627,6 +645,7 @@ describe('FARA tool invocation', () => {
       entity: '',
       name_contains: '',
       country: '',
+      document_type: '',
       status: '',
       registration_number: '',
       detail: '',
@@ -889,4 +908,281 @@ describe('FARA call deadline', () => {
       ]);
     },
   );
+});
+
+describe('FARA detail document filters and registrant cooldown (#33, #30)', () => {
+  const docRows = [
+    {
+      DATE_STAMPED: '2026-12-08T00:00:00',
+      REGISTRATION_NUMBER: 6170,
+      FOREIGN_PRINCIPAL_COUNTRY: '',
+      DOCUMENT_TYPE: 'Amendment',
+      REGISTRANT_NAME: 'Mercury Public Affairs, LLC',
+      URL: 'https://efile.fara.gov/docs/6170-Amendment-20261208-18.pdf',
+      SHORT_FORM_NAME: '',
+      FOREIGN_PRINCIPAL_NAME: '',
+    },
+    {
+      DATE_STAMPED: '2026-05-13T00:00:00',
+      REGISTRATION_NUMBER: 6170,
+      FOREIGN_PRINCIPAL_COUNTRY: 'KOREA, SOUTH',
+      DOCUMENT_TYPE: 'Exhibit AB',
+      REGISTRANT_NAME: 'Mercury Public Affairs, LLC',
+      URL: 'https://efile.fara.gov/docs/6170-Exhibit-AB-20260513-5.pdf',
+      SHORT_FORM_NAME: '',
+      FOREIGN_PRINCIPAL_NAME: 'Embassy of the Republic of Korea in the USA',
+    },
+    {
+      DATE_STAMPED: '2025-12-23T00:00:00',
+      REGISTRATION_NUMBER: 6170,
+      FOREIGN_PRINCIPAL_COUNTRY: 'QATAR',
+      DOCUMENT_TYPE: 'Exhibit AB',
+      REGISTRANT_NAME: 'Mercury Public Affairs, LLC',
+      URL: 'https://efile.fara.gov/docs/6170-Exhibit-AB-20251223-142.pdf',
+      SHORT_FORM_NAME: '',
+      FOREIGN_PRINCIPAL_NAME: 'Embassy of the State of Qatar',
+    },
+    {
+      DATE_STAMPED: '2023-03-01T00:00:00',
+      REGISTRATION_NUMBER: 6170,
+      FOREIGN_PRINCIPAL_COUNTRY: 'QATAR',
+      DOCUMENT_TYPE: 'Exhibit AB',
+      REGISTRANT_NAME: 'Mercury Public Affairs, LLC',
+      URL: 'https://efile.fara.gov/docs/6170-Exhibit-AB-20230301-120.pdf',
+      SHORT_FORM_NAME: '',
+      FOREIGN_PRINCIPAL_NAME: 'Embassy of the State of Qatar',
+    },
+    {
+      DATE_STAMPED: '2018-07-13T00:00:00',
+      REGISTRATION_NUMBER: 6170,
+      FOREIGN_PRINCIPAL_COUNTRY: 'QATAR',
+      DOCUMENT_TYPE: 'Informational Materials',
+      REGISTRANT_NAME: 'Mercury Public Affairs, LLC',
+      URL: 'https://efile.fara.gov/docs/6170-Informational-Materials-20180713-21.pdf',
+      SHORT_FORM_NAME: '',
+      FOREIGN_PRINCIPAL_NAME: 'Embassy of the State of Qatar',
+    },
+    {
+      DATE_STAMPED: '1995-07-20T00:00:00',
+      REGISTRATION_NUMBER: 6170,
+      FOREIGN_PRINCIPAL_COUNTRY: '',
+      DOCUMENT_TYPE: 'Dissemination Report',
+      REGISTRANT_NAME: 'Mercury Public Affairs, LLC',
+      URL: 'https://efile.fara.gov/docs/6170-Dissemination-Report-19950720-1.pdf',
+      SHORT_FORM_NAME: '',
+      FOREIGN_PRINCIPAL_NAME: '',
+    },
+  ];
+
+  it('filters detail documents by country and document_type on both surfaces, pins continuations, and rejects changed or added filters', async () => {
+    const calls = install((url) =>
+      url.pathname === REGISTRANTS_ZIP
+        ? snapshotResponse('registrants', registrant('6170', 'Mercury Public Affairs, LLC'))
+        : Response.json({ ROWSET: { ROW: docRows } }),
+    );
+    const ctx = context();
+    const first = await invoke(
+      {
+        mode: 'detail',
+        detail: 'documents',
+        registration_number: '6170',
+        country: '  QATAR  ',
+        document_type: '  Exhibit AB  ',
+        page_size: 1,
+      },
+      ctx,
+    );
+    expect(first.output).toMatchObject({
+      mode: 'detail',
+      detail: 'documents',
+      status: 'all',
+      total_matches: 2,
+      records_returned: 1,
+      output_complete: false,
+      coverage: { complete: true, records_fetched: 2, unique_records: 2 },
+      effective_filters: {
+        mode: 'detail',
+        detail: 'documents',
+        status: 'all',
+        registration_number: '6170',
+        country: 'QATAR',
+        document_type: 'Exhibit AB',
+        page_size: 1,
+      },
+    });
+    expect(first.output.records[0]?.document_url).toBe(
+      'https://efile.fara.gov/docs/6170-Exhibit-AB-20251223-142.pdf',
+    );
+    expect(first.text).toContain('https://efile.fara.gov/docs/6170-Exhibit-AB-20251223-142.pdf');
+
+    // Continuation repeating filters unchanged succeeds and replays identically.
+    const second = await invoke(
+      { cursor: first.output.next_cursor!, country: 'QATAR', document_type: 'Exhibit AB' },
+      ctx,
+    );
+    expect(second.output.records[0]?.document_url).toBe(
+      'https://efile.fara.gov/docs/6170-Exhibit-AB-20230301-120.pdf',
+    );
+    expect(second.output.output_complete).toBe(true);
+    expect((await invoke({ cursor: first.output.next_cursor! }, ctx)).output).toEqual(
+      second.output,
+    );
+
+    // Changing document_type or country on a continuation fails cursor_invalid.
+    await expect(
+      invoke({ cursor: first.output.next_cursor!, document_type: 'Informational Materials' }, ctx),
+    ).rejects.toMatchObject({ data: { reason: 'cursor_invalid' } });
+    await expect(
+      invoke({ cursor: first.output.next_cursor!, country: 'KOREA, SOUTH' }, ctx),
+    ).rejects.toMatchObject({ data: { reason: 'cursor_invalid' } });
+
+    // Adding a filter to an originally unfiltered continuation also fails cursor_invalid.
+    const unfiltered = await invoke(
+      { mode: 'detail', detail: 'documents', registration_number: '6170', page_size: 1 },
+      ctx,
+    );
+    await expect(
+      invoke({ cursor: unfiltered.output.next_cursor!, document_type: 'Exhibit AB' }, ctx),
+    ).rejects.toMatchObject({ data: { reason: 'cursor_invalid' } });
+    await expect(
+      invoke({ cursor: unfiltered.output.next_cursor!, country: 'QATAR' }, ctx),
+    ).rejects.toMatchObject({ data: { reason: 'cursor_invalid' } });
+
+    // Open label (Dissemination Report) and punctuation-variant country (KOREA, SOUTH) match with 0 bulk-principal calls.
+    const diss = await invoke({
+      mode: 'detail',
+      detail: 'documents',
+      registration_number: '6170',
+      document_type: 'dissemination report',
+    });
+    expect(diss.output.total_matches).toBe(1);
+    expect(diss.output.records[0]?.document_type).toBe('Dissemination Report');
+
+    const korea = await invoke({
+      mode: 'detail',
+      detail: 'documents',
+      registration_number: '6170',
+      country: 'korea, south',
+    });
+    expect(korea.output.total_matches).toBe(1);
+    expect(korea.output.records[0]?.country).toBe('KOREA, SOUTH');
+
+    // Exact-multiple page_size completes in one window with no trailing cursor.
+    const exactFit = await invoke({
+      mode: 'detail',
+      detail: 'documents',
+      registration_number: '6170',
+      country: 'QATAR',
+      document_type: 'Exhibit AB',
+      page_size: 2,
+    });
+    expect(exactFit.output).toMatchObject({
+      total_matches: 2,
+      records_returned: 2,
+      output_complete: true,
+      truncated: false,
+    });
+    expect(exactFit.output).not.toHaveProperty('next_cursor');
+
+    // Blank country and document_type normalize to omitted on both documents and non-documents detail.
+    const blankDocs = await invoke({
+      mode: 'detail',
+      detail: 'documents',
+      registration_number: '6170',
+      country: '   ',
+      document_type: '',
+    });
+    expect(blankDocs.output.total_matches).toBe(docRows.length);
+    expect(blankDocs.output.effective_filters).not.toHaveProperty('country');
+    expect(blankDocs.output.effective_filters).not.toHaveProperty('document_type');
+    expect(calls.some((path) => path.includes('ForeignPrincipals'))).toBe(false);
+
+    // Non-documents detail with blank country/document_type is also accepted as omitted.
+    install((url) =>
+      url.pathname === REGISTRANTS_ZIP
+        ? snapshotResponse('registrants', registrant('6170', 'Mercury Public Affairs, LLC'))
+        : Response.json({ ROWSET: '' }),
+    );
+    const blankPrincipals = await invoke({
+      mode: 'detail',
+      detail: 'foreign_principals',
+      registration_number: '6170',
+      country: '   ',
+      document_type: '  ',
+    });
+    expect(blankPrincipals.output.detail).toBe('foreign_principals');
+    expect(blankPrincipals.output.effective_filters).not.toHaveProperty('country');
+    expect(blankPrincipals.output.effective_filters).not.toHaveProperty('document_type');
+  });
+
+  it('renders filtered-empty document notices without never-existed notice and spends 0 snapshot requests', async () => {
+    const calls = install((url) =>
+      url.pathname === REGISTRANTS_ZIP
+        ? snapshotResponse('registrants', registrant('6170', 'Mercury Public Affairs, LLC'))
+        : Response.json({ ROWSET: { ROW: docRows } }),
+    );
+    const result = await invoke({
+      mode: 'detail',
+      detail: 'documents',
+      registration_number: '6170',
+      document_type: 'Amendment',
+      country: 'QATAR',
+    });
+    expect(result.output.total_matches).toBe(0);
+    expect(result.output.records).toEqual([]);
+    expect(result.output.notices[0]).toContain('Registration 6170 has 6 documents');
+    expect(result.output.notices[0]).toContain('Exhibit AB');
+    expect(result.output.notices.join(' ')).not.toContain('never existed');
+    expect(result.text).toContain('Registration 6170 has 6 documents');
+    expect(result.text).not.toContain('never existed');
+    expect(calls).toEqual(['/api/v1/RegDocs/json/6170']);
+  });
+
+  it('degrades subsequent detail tool calls during registrant snapshot cooldown with 0 ZIP requests on both surfaces', async () => {
+    let failing = true;
+    const calls = install((url) =>
+      url.pathname === REGISTRANTS_ZIP
+        ? failing
+          ? new Response('unavailable', { status: 503, headers: { 'Retry-After': '120' } })
+          : snapshotResponse('registrants', registrant('7108', 'Firm A', '05/11/2022'))
+        : Response.json({
+            ROWSET: { ROW: { REG_NUMBER: 7108, FP_NAME: 'Synthetic principal' } },
+          }),
+    );
+    const first = await invoke({ mode: 'detail', registration_number: '7108' });
+    const failedAt = Date.now();
+    const notice =
+      "Registrant status is unknown for 1 of 1 records: the daily registrant snapshot could not be read. Those records omit registrant_status and carry the default Active registrant listing_url, which does not state their registrant's status.";
+    expect(first.output.notices).toContain(notice);
+    expect(first.text).toContain(notice);
+    expect(calls).toEqual(['/api/v1/ForeignPrincipals/json/Active/7108', REGISTRANTS_ZIP]);
+
+    // During 120 s cooldown: 0 ZIP requests, identical degraded output on both surfaces.
+    failing = false;
+    vi.setSystemTime(failedAt + 90_000);
+    const second = await invoke({ mode: 'detail', registration_number: '7108' });
+    expect(second.output.notices).toContain(notice);
+    expect(second.text).toContain(notice);
+    expect(second.output.records[0]).not.toHaveProperty('registrant_status');
+    expect(calls).toEqual([
+      '/api/v1/ForeignPrincipals/json/Active/7108',
+      REGISTRANTS_ZIP,
+      '/api/v1/ForeignPrincipals/json/Active/7108',
+    ]);
+
+    // After 120 s cooldown expires: retries ZIP and enriches registrant_status.
+    vi.setSystemTime(failedAt + 120_000);
+    const third = await invoke({ mode: 'detail', registration_number: '7108' });
+    expect(third.output.records[0]).toMatchObject({
+      registrant_status: 'terminated',
+      listing_url: TERMINATED,
+    });
+    expect(calls).toEqual([
+      '/api/v1/ForeignPrincipals/json/Active/7108',
+      REGISTRANTS_ZIP,
+      '/api/v1/ForeignPrincipals/json/Active/7108',
+      '/api/v1/ForeignPrincipals/json/Active/7108',
+      REGISTRANTS_ZIP,
+    ]);
+  });
 });

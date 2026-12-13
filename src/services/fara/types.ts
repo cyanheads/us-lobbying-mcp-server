@@ -10,9 +10,11 @@ export interface FaraSearch {
   name_contains?: string;
   status?: FaraStatus;
 }
-/** A live detail collection; documents have no status arms. */
+/** A live detail collection; documents have no status arms and accept local country and document_type filters. */
 export interface FaraDetail {
+  country?: string;
   detail?: 'foreign_principals' | 'short_forms' | 'documents';
+  document_type?: string;
   registration_number: string;
   status?: FaraStatus;
 }

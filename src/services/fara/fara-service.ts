@@ -24,7 +24,7 @@ import {
   FaraShortFormWireSchema,
   faraDetailEnvelopeSchema,
 } from '@/domain/fara.js';
-import { IdSchema, JsonValueSchema, normalizeSourceId } from '@/domain/json.js';
+import { IdSchema, JsonValueSchema, normalizeSourceId, optionalText } from '@/domain/json.js';
 import { SingleFlight } from '@/services/single-flight.js';
 import type { FaraDetail, FaraSearch, FaraSourceResult, FaraStatus } from './types.js';
 
@@ -58,6 +58,22 @@ interface Snapshot {
 }
 const snapshots = new Map<SnapshotKind, Snapshot>();
 const flights = new SingleFlight<SnapshotKind, Snapshot>();
+/** Default cooldown after a registrant snapshot upstream or archive failure (detail mode only). */
+const REGISTRANTS_COOLDOWN_DEFAULT_MS = 60_000;
+/** Upper cap on an upstream Retry-After cooldown for detail-mode registrant status reads. */
+const REGISTRANTS_COOLDOWN_MAX_MS = 300_000;
+interface RegistrantsFlightState {
+  dispatched: boolean;
+  retryAfterUntilMs: number;
+  signal: AbortSignal;
+  upstreamFailed: boolean;
+}
+/**
+ * Absolute epoch-ms instant until which detail-mode optional registrant status reads skip uncached
+ * snapshot loads after an upstream or archive failure. `search()` ignores this and clears it on success.
+ */
+let registrantsCooldownUntilMs = 0;
+let activeRegistrantsFlight: RegistrantsFlightState | undefined;
 /**
  * The bulk XML is Windows-1252, its 0x80–0x9F bytes punctuation such as ’ – “ and letters such as š. WHATWG
  * windows-1252 gives every byte one code point, the five bytes it leaves undefined their C1 code points.
@@ -184,6 +200,61 @@ function emptyActiveNote(
       ? `${note} The registration is terminated in the daily registrant snapshot.`
       : `${note} Its registrant status is unknown: ${because[status]}.`;
 }
+/** Factual notice when local filters eliminate every row of a non-empty document collection. */
+function filteredEmptyDocumentsNote(
+  id: string,
+  total: number,
+  country: string | undefined,
+  documentType: string | undefined,
+): string {
+  const applied = [
+    ...(documentType ? [`document_type "${documentType}"`] : []),
+    ...(country ? [`country "${country}"`] : []),
+  ].join(' and ');
+  const noun = total === 1 ? 'document' : 'documents';
+  const base = `Registration ${id} has ${total} ${noun}, none matching ${applied}; omit the filter to inspect the full document list.`;
+  return country
+    ? `${base} Only principal-scoped documents such as Exhibit AB and Informational Materials carry a foreign-principal country, and RegDocs country punctuation (for example, "KOREA, SOUTH") can differ from the bulk foreign-principal list.`
+    : base;
+}
+/** Filter fetched RegDocs rows locally using trimmed, case-insensitive exact matching. */
+function filterDocuments(
+  records: FaraRecord[],
+  country: string | undefined,
+  documentType: string | undefined,
+): FaraRecord[] {
+  const wantCountry = country?.toLocaleLowerCase('en-US');
+  const wantDocType = documentType?.toLocaleLowerCase('en-US');
+  return records.filter(
+    (record) =>
+      (!wantDocType || record.document_type?.trim().toLocaleLowerCase('en-US') === wantDocType) &&
+      (!wantCountry || record.country?.trim().toLocaleLowerCase('en-US') === wantCountry),
+  );
+}
+/** Parse an RFC 9110 Retry-After header (delta-seconds or HTTP-date) into ms from `now`, or undefined. */
+function parseRetryAfterMs(header: string | null, now: number): number | undefined {
+  const trimmed = header?.trim();
+  if (!trimmed) return undefined;
+  if (/^\d+$/.test(trimmed)) return Number(trimmed) * 1_000;
+  if (!/[A-Za-z]/.test(trimmed)) return undefined;
+  const dateMs = Date.parse(trimmed);
+  return Number.isNaN(dateMs) ? undefined : Math.max(0, dateMs - now);
+}
+function recordRetryAfter(state: RegistrantsFlightState, header: string | null): void {
+  const now = Date.now();
+  const parsed = parseRetryAfterMs(header, now);
+  if (parsed === undefined) return;
+  const clamped = Math.min(
+    Math.max(parsed, REGISTRANTS_COOLDOWN_DEFAULT_MS),
+    REGISTRANTS_COOLDOWN_MAX_MS,
+  );
+  state.retryAfterUntilMs = Math.max(state.retryAfterUntilMs, now + clamped);
+}
+function armRegistrantsCooldown(state: RegistrantsFlightState): void {
+  const now = Date.now();
+  const targetUntilMs = Math.max(now + REGISTRANTS_COOLDOWN_DEFAULT_MS, state.retryAfterUntilMs);
+  registrantsCooldownUntilMs = Math.max(registrantsCooldownUntilMs, targetUntilMs);
+}
 function field(raw: XmlRow, key: string): string | undefined {
   const value = raw[key];
   if (value !== undefined && typeof value !== 'string') throw schemaFailure();
@@ -300,6 +371,11 @@ export class FaraService {
       acquiredUrl: string,
     ) => T | Promise<T>,
     documentsRegistration?: string,
+    hooks?: {
+      onDispatch?: () => void;
+      onErrorResponse?: (response: Response) => void;
+      onNetworkFailure?: () => void;
+    },
   ): Promise<T> {
     const deadlineAtMs = Date.now() + deadlineMs;
     return withRetry(
@@ -321,6 +397,7 @@ export class FaraService {
               let response: Response;
               let bytes: Uint8Array;
               try {
+                hooks?.onDispatch?.();
                 response = await this.fetcher(url, {
                   signal: exchange,
                   redirect: 'manual',
@@ -353,7 +430,8 @@ export class FaraService {
                   exchange.throwIfAborted();
                   return { redirect: target.href };
                 }
-                if (!response.ok)
+                if (!response.ok) {
+                  hooks?.onErrorResponse?.(response);
                   throw await httpErrorFromResponse(response, {
                     service: 'FARA',
                     captureBody: false,
@@ -363,6 +441,7 @@ export class FaraService {
                       retryable: [408, 429, 500, 502, 503, 504].includes(response.status),
                     },
                   });
+                }
                 bytes = new Uint8Array(await response.arrayBuffer());
               } catch (cause) {
                 if (attemptSignal.aborted) throw attemptSignal.reason;
@@ -376,6 +455,7 @@ export class FaraService {
                   )
                 )
                   throw cause;
+                hooks?.onNetworkFailure?.();
                 throw serviceUnavailable(
                   'FARA network exchange failed; retry the same scope.',
                   { reason: 'upstream_unavailable' },
@@ -403,55 +483,86 @@ export class FaraService {
     );
   }
 
-  private async loadSnapshot(kind: SnapshotKind, signal: AbortSignal): Promise<Snapshot> {
+  private async loadSnapshot(
+    kind: SnapshotKind,
+    signal: AbortSignal,
+    flightState?: RegistrantsFlightState,
+  ): Promise<Snapshot> {
     const { noun, root, record } = ARCHIVES[kind];
     const path = `/bulk/zip/FARA_All_${noun}.xml.zip`;
     try {
-      return await this.request(path, signal, TOOL_DEADLINE_MS, (bytes, response, parseSignal) => {
-        let members: ReturnType<typeof unzipSync>;
-        try {
-          members = unzipSync(bytes);
-        } catch (cause) {
-          throw schemaFailure(cause);
-        }
-        const member = members[`FARA_All_${noun}.xml`];
-        if (!member) throw schemaFailure();
-        const text = bulkText.decode(member);
-        if (/<!DOCTYPE|<!ENTITY|<__proto__(?:\s|>|\/)/i.test(text)) throw schemaFailure();
-        let parsed: unknown;
-        try {
-          SyntaxValidator.validate(text);
-          parsed = xmlParser.parse(text);
-        } catch (cause) {
-          throw schemaFailure(cause);
-        }
-        const json = sourceParse(JsonValueSchema, parsed);
-        const envelope = sourceParse(
-          z.object({ [root]: z.object({ ROW: z.union([xmlRow, z.array(xmlRow)]) }) }),
-          json,
-        );
-        const collection = envelope[root];
-        if (!collection) throw schemaFailure();
-        const rows = Array.isArray(collection.ROW) ? collection.ROW : [collection.ROW];
-        const records: FaraRecord[] = [];
-        for (const row of rows) {
-          parseSignal.throwIfAborted();
-          const { '#text': layout, ...raw } = row;
-          if (layout !== undefined && (typeof layout !== 'string' || layout.trim() !== ''))
-            throw schemaFailure();
-          records.push(record(raw));
-        }
-        const lastModified = response.headers.get('last-modified');
-        return {
-          records,
-          retrievedAt: new Date().toISOString(),
-          url: `${ORIGIN}${path}`,
-          ...(lastModified !== null && { lastModified }),
-        };
-      });
+      return await this.request(
+        path,
+        signal,
+        TOOL_DEADLINE_MS,
+        (bytes, response, parseSignal) => {
+          let members: ReturnType<typeof unzipSync>;
+          try {
+            members = unzipSync(bytes);
+          } catch (cause) {
+            throw schemaFailure(cause);
+          }
+          const member = members[`FARA_All_${noun}.xml`];
+          if (!member) throw schemaFailure();
+          const text = bulkText.decode(member);
+          if (/<!DOCTYPE|<!ENTITY|<__proto__(?:\s|>|\/)/i.test(text)) throw schemaFailure();
+          let parsed: unknown;
+          try {
+            SyntaxValidator.validate(text);
+            parsed = xmlParser.parse(text);
+          } catch (cause) {
+            throw schemaFailure(cause);
+          }
+          const json = sourceParse(JsonValueSchema, parsed);
+          const envelope = sourceParse(
+            z.object({ [root]: z.object({ ROW: z.union([xmlRow, z.array(xmlRow)]) }) }),
+            json,
+          );
+          const collection = envelope[root];
+          if (!collection) throw schemaFailure();
+          const rows = Array.isArray(collection.ROW) ? collection.ROW : [collection.ROW];
+          const records: FaraRecord[] = [];
+          for (const row of rows) {
+            parseSignal.throwIfAborted();
+            const { '#text': layout, ...raw } = row;
+            if (layout !== undefined && (typeof layout !== 'string' || layout.trim() !== ''))
+              throw schemaFailure();
+            records.push(record(raw));
+          }
+          const lastModified = response.headers.get('last-modified');
+          return {
+            records,
+            retrievedAt: new Date().toISOString(),
+            url: `${ORIGIN}${path}`,
+            ...(lastModified !== null && { lastModified }),
+          };
+        },
+        undefined,
+        flightState
+          ? {
+              onDispatch: () => {
+                flightState.dispatched = true;
+              },
+              onErrorResponse: (response) => {
+                flightState.upstreamFailed = true;
+                if (response.status === 429 || response.status === 503)
+                  recordRetryAfter(flightState, response.headers.get('retry-after'));
+              },
+              onNetworkFailure: () => {
+                flightState.upstreamFailed = true;
+              },
+            }
+          : undefined,
+      );
     } catch (cause) {
       if (signal.aborted) throw signal.reason;
       if (!(cause instanceof McpError)) throw cause;
+      if (
+        flightState &&
+        (flightState.upstreamFailed ||
+          (flightState.dispatched && cause.data?.reason !== 'pacer_shed'))
+      )
+        armRegistrantsCooldown(flightState);
       if (
         cause.code === JsonRpcErrorCode.RateLimited ||
         cause.data?.reason === 'source_schema_changed'
@@ -478,33 +589,64 @@ export class FaraService {
     const cached = this.cached(kind);
     if (cached) return cached;
     return await flights.join(kind, signal, async (flightSignal) => {
-      const loaded = await this.loadSnapshot(kind, flightSignal);
-      snapshots.set(kind, loaded);
-      return loaded;
+      const state: RegistrantsFlightState | undefined =
+        kind === 'registrants'
+          ? { dispatched: false, retryAfterUntilMs: 0, signal: flightSignal, upstreamFailed: false }
+          : undefined;
+      if (state) activeRegistrantsFlight = state;
+      try {
+        const loaded = await this.loadSnapshot(kind, flightSignal, state);
+        snapshots.set(kind, loaded);
+        if (kind === 'registrants') registrantsCooldownUntilMs = 0;
+        return loaded;
+      } finally {
+        if (state && activeRegistrantsFlight === state) activeRegistrantsFlight = undefined;
+      }
     });
   }
 
   /**
    * The registrant snapshot for a detail collection's status, or undefined when it cannot be read within its own
-   * bound, which ends before the call deadline. The end of the call itself (`scope`: caller cancellation or the
-   * call deadline) and programmer errors throw; leaving the shared load stops only this caller's wait.
+   * bound, which ends before the call deadline. Skips uncached reads during a detail-mode failure cooldown or
+   * when the shared pacer cooldown already outlasts this read's budget. The end of the call itself (`scope`:
+   * caller cancellation or the call deadline) and programmer errors throw; leaving the shared load stops only
+   * this caller's wait.
    */
   private async registrantsWithin(
     scope: AbortSignal,
     deadlineAtMs: number,
   ): Promise<Snapshot | undefined> {
     scope.throwIfAborted();
-    const budgetMs = Math.min(STATUS_READ_MS, deadlineAtMs - STATUS_READ_RESERVE_MS - Date.now());
-    // With no time left the read sends nothing: a fresh cached snapshot still answers, a cold one stays unread.
-    if (budgetMs <= 0) return this.cached('registrants');
+    const cached = this.cached('registrants');
+    if (cached) return cached;
+    const now = Date.now();
+    const rawBudgetMs = deadlineAtMs - STATUS_READ_RESERVE_MS - now;
+    // With no time left the read sends nothing: a fresh cached snapshot already answered above.
+    if (rawBudgetMs <= 0) return undefined;
+    const budgetMs = Math.min(STATUS_READ_MS, rawBudgetMs);
+    if (now < registrantsCooldownUntilMs) return undefined;
+    if (pacer.cooldown.remainingMs >= budgetMs) return undefined;
+    const fullStatusBudget = rawBudgetMs >= STATUS_READ_MS;
     const bound = new AbortController();
     // A timer, not AbortSignal.timeout(): the bound runs on the clock of the pacer gaps and retry backoffs it races.
     const timer = setTimeout(() => bound.abort(), budgetMs);
+    let flight: RegistrantsFlightState | undefined;
     try {
-      return await this.snapshot('registrants', AbortSignal.any([scope, bound.signal]));
+      const joined = this.snapshot('registrants', AbortSignal.any([scope, bound.signal]));
+      // `snapshot()` synchronously enters `flights.join` and sets `activeRegistrantsFlight` before its first await.
+      flight = activeRegistrantsFlight;
+      return await joined;
     } catch (cause) {
       if (scope.aborted) throw scope.reason;
-      if (bound.signal.aborted || cause instanceof McpError) return undefined;
+      if (bound.signal.aborted) {
+        if (
+          flight?.signal.aborted &&
+          (flight.upstreamFailed || (fullStatusBudget && flight.dispatched))
+        )
+          armRegistrantsCooldown(flight);
+        return undefined;
+      }
+      if (cause instanceof McpError) return undefined;
       throw cause;
     } finally {
       clearTimeout(timer);
@@ -603,8 +745,14 @@ export class FaraService {
     const scope = callSignal(signal, deadlineAtMs);
     const id = IdSchema.parse(input.registration_number);
     const detail = input.detail ?? 'foreign_principals';
+    const country = optionalText(input.country);
+    const documentType = optionalText(input.document_type);
     if (detail === 'documents' && input.status && input.status !== 'all')
       throw validationError('FARA documents have no status filter.', { reason: 'invalid_filter' });
+    if (detail !== 'documents' && (country || documentType))
+      throw validationError('country and document_type in detail mode require detail documents.', {
+        reason: 'invalid_filter',
+      });
     const status = input.status ?? (detail === 'documents' ? 'all' : 'active');
     const statuses = status === 'all' ? (['active', 'terminated'] as const) : [status];
     const paths =
@@ -614,7 +762,7 @@ export class FaraService {
             (arm) =>
               `/api/v1/${detail === 'foreign_principals' ? 'ForeignPrincipals' : 'ShortFormRegistrants'}/json/${arm === 'active' ? 'Active' : 'Terminated'}/${id}`,
           );
-    const records: FaraRecord[] = [];
+    const fetched: FaraRecord[] = [];
     const sourceUrls = paths.map((path) => `${ORIGIN}${path}`);
     for (const [index, path] of paths.entries()) {
       scope.throwIfAborted();
@@ -705,12 +853,17 @@ export class FaraService {
         },
         detail === 'documents' ? id : undefined,
       );
-      records.push(...result);
+      fetched.push(...result);
     }
     const retrievedAt = new Date().toISOString();
+    const records =
+      detail === 'documents' && (country || documentType)
+        ? filterDocuments(fetched, country, documentType)
+        : fetched;
+    const filteredEmpty = detail === 'documents' && fetched.length > 0 && records.length === 0;
     // An empty active principal or short-form collection still reads the status its note names.
     const emptyActive =
-      records.length === 0 && status === 'active' && detail !== 'documents' ? detail : undefined;
+      fetched.length === 0 && status === 'active' && detail !== 'documents' ? detail : undefined;
     const registrants =
       records.length > 0 || emptyActive
         ? await this.registrantsWithin(scope, deadlineAtMs)
@@ -729,8 +882,9 @@ export class FaraService {
           snapshot_last_modified: registrants.lastModified,
         }),
       }),
-      notices:
-        records.length === 0
+      notices: filteredEmpty
+        ? [filteredEmptyDocumentsNote(id, fetched.length, country, documentType)]
+        : fetched.length === 0
           ? [
               'An empty FARA detail collection does not establish that the registration never existed.',
               ...(emptyActive ? [emptyActiveNote(id, emptyActive, index)] : []),

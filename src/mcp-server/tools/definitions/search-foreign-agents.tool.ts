@@ -45,7 +45,15 @@ const scopeSchema = z.strictObject({
   country: z
     .string()
     .optional()
-    .describe('Exact represented country/location label, foreign-principal search only.'),
+    .describe(
+      'Exact represented country/location label for foreign-principal search (validated against the bulk principal snapshot) or detail documents (matched case-insensitively against live RegDocs labels without bulk validation, preserving RegDocs punctuation such as KOREA, SOUTH).',
+    ),
+  document_type: z
+    .string()
+    .optional()
+    .describe(
+      'Exact case-insensitive FARA document type label (for example, Exhibit AB, Informational Materials, Short-Form, Supplemental Statement, Amendment, Dissemination Report, Exhibit C), detail documents only.',
+    ),
   status: optionalMode(Status.optional()).describe(
     'Status of the selected record itself, default active; documents require all.',
   ),
@@ -176,16 +184,18 @@ export const searchForeignAgentsTool = tool(NAME, {
     const status = scope.status ?? (detail === 'documents' ? 'all' : 'active');
     if (mode === 'search' && (scope.registration_number || scope.detail))
       throw ctx.fail('invalid_filter', 'registration_number and detail require mode detail.');
-    if (
-      mode === 'detail' &&
-      (scope.entity || scope.country || scope.name_contains || !scope.registration_number)
-    )
+    if (mode === 'detail' && (scope.entity || scope.name_contains || !scope.registration_number))
       throw ctx.fail(
         'invalid_filter',
-        'Detail requires registration_number and excludes entity, country and name_contains.',
+        'Detail requires registration_number and excludes entity and name_contains.',
       );
-    if (scope.country && entity !== 'foreign_principals')
-      throw ctx.fail('invalid_filter', 'country requires a foreign_principals search.');
+    if (scope.document_type && detail !== 'documents')
+      throw ctx.fail('invalid_filter', 'document_type requires mode detail with detail documents.');
+    if (scope.country && entity !== 'foreign_principals' && detail !== 'documents')
+      throw ctx.fail(
+        'invalid_filter',
+        'country requires a foreign_principals search or detail documents.',
+      );
     if (detail === 'documents' && status !== 'all')
       throw ctx.fail('invalid_filter', 'Document collections require status all.');
     // multipleOf(1) admits float noise such as 20.000000000000004; scope and window use the integer it denotes.
@@ -200,6 +210,7 @@ export const searchForeignAgentsTool = tool(NAME, {
       ...(scope.registration_number && { registration_number: scope.registration_number }),
       ...(scope.name_contains && { name_contains: scope.name_contains }),
       ...(scope.country && { country: scope.country }),
+      ...(scope.document_type && { document_type: scope.document_type }),
     });
     if (!input.cursor) recordClamps(ctx, NAME, delivery_limits);
     const source = checkpoint
@@ -220,6 +231,8 @@ export const searchForeignAgentsTool = tool(NAME, {
               registration_number: scope.registration_number ?? '',
               ...(detail && { detail }),
               status,
+              ...(scope.country && { country: scope.country }),
+              ...(scope.document_type && { document_type: scope.document_type }),
             },
             ctx.signal,
             ctx.deadlineAtMs,
