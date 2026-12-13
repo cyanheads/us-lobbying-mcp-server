@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.2.2](changelog/0.2.x/0.2.2.md) — 2026-12-13
+
+FARA detail documents gain local document_type and country filters plus a registrant snapshot failure cooldown, LDA gateway HTML 403 blocks classify as Forbidden with query hints, LD-203 reports add matched_items_only trimming, lobbyist empty notices match active filters, and opt-in usage reports are enabled.
+
 ## [0.2.1](changelog/0.2.x/0.2.1.md) — 2026-11-28
 
 Slow LDA scans pause with a cursor instead of timing out, FARA detail records carry registrant status, bulk-snapshot punctuation decodes correctly, the year ceiling follows the clock, and uslobbying_search_filings gains lobbyist_covered_position and affiliated_organization_name filters.
